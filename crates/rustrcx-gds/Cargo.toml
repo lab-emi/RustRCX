@@ -1,0 +1,23 @@
+[package]
+name = "rustrcx-gds"
+description = "Full GDSII/OASIS connectivity, device recognition, arbitrary-polygon 2.5D capacitance, and 2D FVM sheet-resistance extraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustrcx-core.workspace = true
+rustrcx-profile.workspace = true
+rustrcx-formats.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

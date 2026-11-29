@@ -1,0 +1,22 @@
+[package]
+name = "rustrcx-solver"
+description = "Native pure-Rust 3D layered-dielectric FD/Multigrid and 3D BEM electrostatic field solvers, TICER RC reduction, and Y(jw) admittance verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustrcx-core.workspace = true
+rustrcx-profile.workspace = true
+rustrcx-formats.workspace = true
+rustrcx-gds.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

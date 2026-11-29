@@ -1,0 +1,27 @@
+[package]
+name = "rustrcx-cli"
+description = "Unified rustrcx CLI for full GDS/OASIS/DEF parasitic extraction, 3D field solving, RC reduction, and admittance checking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustrcx"
+path = "src/main.rs"
+
+[dependencies]
+rustrcx-core.workspace = true
+rustrcx-profile.workspace = true
+rustrcx-formats.workspace = true
+rustrcx-gds.workspace = true
+rustrcx-solver.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

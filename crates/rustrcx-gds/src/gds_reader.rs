@@ -1,0 +1,872 @@
+//! Clean-room pure-Rust GDSII (and `.gds.gz`) reader and hierarchical flattener
+//! with cell blackboxing (`--cut`), strict DAG cycle checks, and bounded budgets.
+
+use crate::poly::{path_to_rects, polygon_to_rects};
+use crate::{GdsError, Result};
+use flate2::read::GzDecoder;
+use rustrcx_core::geom::Rect;
+use rustrcx_profile::GdsLayerPair;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+const MAX_GDS_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAX_FLATTENED_SHAPES: usize = 32_000_000;
+const MAX_HIERARCHY_DEPTH: usize = 128;
+
+// GDSII record types (upper byte) + data types (lower byte).
+const REC_UNITS: u16 = 0x0305;
+const REC_ENDLIB: u16 = 0x0400;
+const REC_BGNSTR: u16 = 0x0502;
+const REC_STRNAME: u16 = 0x0606;
+const REC_ENDSTR: u16 = 0x0700;
+const REC_BOUNDARY: u16 = 0x0800;
+const REC_PATH: u16 = 0x0900;
+const REC_SREF: u16 = 0x0A00;
+const REC_AREF: u16 = 0x0B00;
+const REC_TEXT: u16 = 0x0C00;
+const REC_LAYER: u16 = 0x0D02;
+const REC_DATATYPE: u16 = 0x0E02;
+const REC_WIDTH: u16 = 0x0F03;
+const REC_XY: u16 = 0x1003;
+const REC_ENDEL: u16 = 0x1100;
+const REC_SNAME: u16 = 0x1206;
+const REC_COLROW: u16 = 0x1302;
+const REC_TEXTTYPE: u16 = 0x1602;
+const REC_STRING: u16 = 0x1906;
+const REC_STRANS: u16 = 0x1A01;
+const REC_MAG: u16 = 0x1B05;
+const REC_ANGLE: u16 = 0x1C05;
+const REC_PATHTYPE: u16 = 0x2102;
+const REC_BOX: u16 = 0x2D00;
+const REC_BOXTYPE: u16 = 0x2E02;
+const REC_BGNEXTN: u16 = 0x3003;
+const REC_ENDEXTN: u16 = 0x3103;
+
+/// Integer D4 / 2D affine transform (`x' = m00*x + m01*y + tx`, `y' = m10*x + m11*y + ty`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transform {
+    pub m00: i64,
+    pub m01: i64,
+    pub m10: i64,
+    pub m11: i64,
+    pub tx: i64,
+    pub ty: i64,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        m00: 1,
+        m01: 0,
+        m10: 0,
+        m11: 1,
+        tx: 0,
+        ty: 0,
+    };
+
+    /// Build an orthogonal D4 transform from GDS `STRANS`, `ANGLE`, and translation `at`.
+    #[must_use]
+    pub fn from_gds(reflect_x: bool, angle_deg: f64, at: [i64; 2]) -> Self {
+        let q = ((angle_deg / 90.0).round() as i64).rem_euclid(4);
+        let (c, s) = match q {
+            0 => (1, 0),
+            1 => (0, 1),
+            2 => (-1, 0),
+            _ => (0, -1),
+        };
+        let sy = if reflect_x { -1 } else { 1 };
+        // Reflect across X axis first (`y -> -y`), then rotate CCW by `angle`, then translate.
+        Self {
+            m00: c,
+            m01: -s * sy,
+            m10: s,
+            m11: c * sy,
+            tx: at[0],
+            ty: at[1],
+        }
+    }
+
+    /// Compose `self * child`.
+    #[inline]
+    #[must_use]
+    pub const fn compose(self, child: Self) -> Self {
+        Self {
+            m00: self.m00 * child.m00 + self.m01 * child.m10,
+            m01: self.m00 * child.m01 + self.m01 * child.m11,
+            m10: self.m10 * child.m00 + self.m11 * child.m10,
+            m11: self.m10 * child.m01 + self.m11 * child.m11,
+            tx: self.m00 * child.tx + self.m01 * child.ty + self.tx,
+            ty: self.m10 * child.tx + self.m11 * child.ty + self.ty,
+        }
+    }
+
+    /// Apply transform to a 2D point.
+    #[inline]
+    #[must_use]
+    pub const fn apply_point(self, p: [i64; 2]) -> [i64; 2] {
+        [
+            self.m00 * p[0] + self.m01 * p[1] + self.tx,
+            self.m10 * p[0] + self.m11 * p[1] + self.ty,
+        ]
+    }
+
+    /// Apply transform to an axis-aligned rectangle (exact for all D4 transforms).
+    #[inline]
+    #[must_use]
+    pub fn apply_rect(self, r: Rect) -> Rect {
+        let p0 = self.apply_point([r.lx, r.ly]);
+        let p1 = self.apply_point([r.ux, r.uy]);
+        Rect::new(
+            p0[0].min(p1[0]),
+            p0[1].min(p1[1]),
+            p0[0].max(p1[0]),
+            p0[1].max(p1[1]),
+        )
+    }
+}
+
+/// GDS `TEXT` label record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GdsLabel {
+    pub layer: GdsLayerPair,
+    pub at: [i64; 2],
+    pub text: String,
+    /// True if label originates directly in the top cell.
+    pub is_top: bool,
+}
+
+/// Child cell placement (`SREF` or `AREF`).
+#[derive(Clone, Debug)]
+pub struct GdsRef {
+    pub cell_name: String,
+    pub reflect_x: bool,
+    pub angle_deg: f64,
+    pub origin: [i64; 2],
+    /// Array repetition `(cols, rows, col_step, row_step)` for `AREF`, or `None` for `SREF`.
+    pub array: Option<(u32, u32, [i64; 2], [i64; 2])>,
+}
+
+/// One GDS cell (structure) before flattening.
+#[derive(Clone, Debug, Default)]
+pub struct GdsCell {
+    pub name: String,
+    /// Pre-decomposed axis-aligned rectangles grouped by `(layer, datatype)`.
+    pub shapes: BTreeMap<GdsLayerPair, Vec<Rect>>,
+    pub labels: Vec<GdsLabel>,
+    pub refs: Vec<GdsRef>,
+}
+
+/// Parsed GDSII library.
+#[derive(Clone, Debug)]
+pub struct GdsLibrary {
+    /// Database units per micron (typically `1000.0` for 1 nm DBU).
+    pub dbu_per_um: f64,
+    /// Cells indexed by structure name (preserves deterministic order).
+    pub cells: BTreeMap<String, GdsCell>,
+}
+
+/// Blackboxed child instance recorded when `--cut` matches a cell.
+#[derive(Clone, Debug)]
+pub struct CutInstance {
+    pub cell_name: String,
+    pub prefix: String,
+    pub bbox: Rect,
+    pub pin_labels: Vec<GdsLabel>,
+}
+
+/// Flattened physical layout of one top cell ready for connectivity & PEX.
+#[derive(Clone, Debug)]
+pub struct FlattenedLayout {
+    pub top_cell: String,
+    pub dbu_per_um: f64,
+    /// Disjoint or raw rectangles per `(layer, datatype)`.
+    pub layers: BTreeMap<GdsLayerPair, Vec<Rect>>,
+    pub labels: Vec<GdsLabel>,
+    pub cut_instances: Vec<CutInstance>,
+    pub bbox: Option<Rect>,
+    pub raw_shape_count: usize,
+}
+
+/// Cell blackboxing pattern (`--cut CELL[=PREFIX]`).
+#[derive(Clone, Debug)]
+pub struct CutRule {
+    pub pattern: String,
+    pub prefix: Option<String>,
+}
+
+impl CutRule {
+    /// Match cell name against glob pattern supporting `*` wildcards.
+    #[must_use]
+    pub fn matches(&self, cell: &str) -> bool {
+        glob_match(&self.pattern, cell)
+    }
+}
+
+/// Simple wildcard glob matcher (`*` and `?`).
+#[must_use]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Decode an 8-byte IBM System/360 Excess-64 real number (GDSII `REAL8`).
+fn decode_gds_real8(bytes: &[u8]) -> f64 {
+    if bytes.len() < 8 || bytes.iter().all(|&b| b == 0) {
+        return 0.0;
+    }
+    let sign = if (bytes[0] & 0x80) != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from(bytes[0] & 0x7F) - 64;
+    let mut mantissa = 0u64;
+    for &b in &bytes[1..8] {
+        mantissa = (mantissa << 8) | u64::from(b);
+    }
+    let frac = (mantissa as f64) / ((1u64 << 56) as f64);
+    sign * frac * 16.0f64.powi(exp)
+}
+
+fn read_i16(b: &[u8]) -> i16 {
+    i16::from_be_bytes([b[0], b[1]])
+}
+
+fn read_i32(b: &[u8]) -> i32 {
+    i32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn decode_gds_str(b: &[u8]) -> String {
+    let trimmed = b
+        .iter()
+        .rposition(|&c| c != 0)
+        .map_or(&b[..0], |p| &b[..=p]);
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+/// Read a `.gds` or `.gds.gz` file from disk into a [`GdsLibrary`].
+///
+/// # Errors
+/// Returns [`GdsError`] on I/O failure, size overflow, or malformed GDSII records.
+pub fn read_gds_file(path: &Path) -> Result<GdsLibrary> {
+    let raw = fs::read(path)?;
+    if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
+        let mut decoder = GzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        if out.len() > MAX_GDS_BYTES {
+            return Err(GdsError::Budget("decompressed GDS exceeds 2 GiB".into()));
+        }
+        parse_gds_bytes(&out)
+    } else {
+        if raw.len() > MAX_GDS_BYTES {
+            return Err(GdsError::Budget("GDS exceeds 2 GiB".into()));
+        }
+        parse_gds_bytes(&raw)
+    }
+}
+
+/// Parse an in-memory GDSII byte stream into a [`GdsLibrary`].
+///
+/// # Errors
+/// Returns [`GdsError::Invalid`] if the binary record framing is truncated or corrupt.
+pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
+    let mut pos = 0usize;
+    let mut dbu_per_um = 1000.0f64;
+    let mut cells: BTreeMap<String, GdsCell> = BTreeMap::new();
+    let mut cur_cell: Option<GdsCell> = None;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ElemKind {
+        None,
+        Boundary,
+        Box,
+        Path,
+        Text,
+        Sref,
+        Aref,
+    }
+    let mut elem = ElemKind::None;
+    let mut layer = 0i16;
+    let mut datatype = 0i16;
+    let mut width = 0i64;
+    let mut pathtype = 0i16;
+    let mut bgnextn = 0i64;
+    let mut endextn = 0i64;
+    let mut strans = 0u16;
+    let mut angle = 0.0f64;
+    let mut cols = 1u32;
+    let mut rows = 1u32;
+    let mut sname = String::new();
+    let mut text_str = String::new();
+    let mut xy: Vec<[i64; 2]> = Vec::new();
+
+    while pos + 4 <= data.len() {
+        let rec_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        let rec_type = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
+        if rec_len < 4 || pos + rec_len > data.len() {
+            return Err(GdsError::Invalid(format!(
+                "invalid GDSII record length {rec_len} at offset {pos}"
+            )));
+        }
+        let payload = &data[pos + 4..pos + rec_len];
+        pos += rec_len;
+
+        match rec_type {
+            REC_UNITS if payload.len() >= 16 => {
+                let dbu_meters = decode_gds_real8(&payload[8..16]);
+                if dbu_meters > 0.0 && dbu_meters.is_finite() {
+                    dbu_per_um = (1e-6 / dbu_meters).round().max(1.0);
+                }
+            }
+            REC_ENDLIB => break,
+            REC_BGNSTR => {
+                cur_cell = Some(GdsCell::default());
+            }
+            REC_STRNAME => {
+                if let Some(cell) = cur_cell.as_mut() {
+                    cell.name = decode_gds_str(payload);
+                }
+            }
+            REC_ENDSTR => {
+                if let Some(cell) = cur_cell.take() {
+                    if !cell.name.is_empty() {
+                        cells.insert(cell.name.clone(), cell);
+                    }
+                }
+            }
+            REC_BOUNDARY | REC_BOX | REC_PATH | REC_TEXT | REC_SREF | REC_AREF => {
+                elem = match rec_type {
+                    REC_BOUNDARY => ElemKind::Boundary,
+                    REC_BOX => ElemKind::Box,
+                    REC_PATH => ElemKind::Path,
+                    REC_TEXT => ElemKind::Text,
+                    REC_SREF => ElemKind::Sref,
+                    REC_AREF => ElemKind::Aref,
+                    _ => ElemKind::None,
+                };
+                layer = 0;
+                datatype = 0;
+                width = 0;
+                pathtype = 0;
+                bgnextn = 0;
+                endextn = 0;
+                strans = 0;
+                angle = 0.0;
+                cols = 1;
+                rows = 1;
+                sname.clear();
+                text_str.clear();
+                xy.clear();
+            }
+            REC_LAYER if payload.len() >= 2 => layer = read_i16(payload),
+            REC_DATATYPE | REC_TEXTTYPE | REC_BOXTYPE if payload.len() >= 2 => {
+                datatype = read_i16(payload);
+            }
+            REC_WIDTH if payload.len() >= 4 => width = i64::from(read_i32(payload)).abs(),
+            REC_PATHTYPE if payload.len() >= 2 => pathtype = read_i16(payload),
+            REC_BGNEXTN if payload.len() >= 4 => bgnextn = i64::from(read_i32(payload)),
+            REC_ENDEXTN if payload.len() >= 4 => endextn = i64::from(read_i32(payload)),
+            REC_STRANS if payload.len() >= 2 => {
+                strans = u16::from_be_bytes([payload[0], payload[1]]);
+            }
+            REC_MAG => {}
+            REC_ANGLE if payload.len() >= 8 => angle = decode_gds_real8(payload),
+            REC_COLROW if payload.len() >= 4 => {
+                cols = read_i16(&payload[0..2]).max(1) as u32;
+                rows = read_i16(&payload[2..4]).max(1) as u32;
+            }
+            REC_SNAME => sname = decode_gds_str(payload),
+            REC_STRING => text_str = decode_gds_str(payload),
+            REC_XY => {
+                for chunk in payload.as_chunks::<8>().0 {
+                    let x = i64::from(read_i32(&chunk[0..4]));
+                    let y = i64::from(read_i32(&chunk[4..8]));
+                    xy.push([x, y]);
+                }
+            }
+            REC_ENDEL => {
+                if let Some(cell) = cur_cell.as_mut() {
+                    let lp = GdsLayerPair::new(layer, datatype);
+                    match elem {
+                        ElemKind::Boundary | ElemKind::Box => {
+                            let rects = polygon_to_rects(&xy);
+                            if !rects.is_empty() {
+                                cell.shapes.entry(lp).or_default().extend(rects);
+                            }
+                        }
+                        ElemKind::Path => {
+                            let rects = path_to_rects(&xy, width, pathtype, bgnextn, endextn);
+                            if !rects.is_empty() {
+                                cell.shapes.entry(lp).or_default().extend(rects);
+                            }
+                        }
+                        ElemKind::Text => {
+                            if let Some(&at) = xy.first() {
+                                if !text_str.is_empty() {
+                                    cell.labels.push(GdsLabel {
+                                        layer: lp,
+                                        at,
+                                        text: text_str.clone(),
+                                        is_top: false,
+                                    });
+                                }
+                            }
+                        }
+                        ElemKind::Sref => {
+                            if let Some(&origin) = xy.first() {
+                                cell.refs.push(GdsRef {
+                                    cell_name: sname.clone(),
+                                    reflect_x: (strans & 0x8000) != 0,
+                                    angle_deg: angle,
+                                    origin,
+                                    array: None,
+                                });
+                            }
+                        }
+                        ElemKind::Aref => {
+                            if xy.len() >= 3 {
+                                let origin = xy[0];
+                                let col_end = xy[1];
+                                let row_end = xy[2];
+                                let cstep = [
+                                    (col_end[0] - origin[0]) / i64::from(cols),
+                                    (col_end[1] - origin[1]) / i64::from(cols),
+                                ];
+                                let rstep = [
+                                    (row_end[0] - origin[0]) / i64::from(rows),
+                                    (row_end[1] - origin[1]) / i64::from(rows),
+                                ];
+                                cell.refs.push(GdsRef {
+                                    cell_name: sname.clone(),
+                                    reflect_x: (strans & 0x8000) != 0,
+                                    angle_deg: angle,
+                                    origin,
+                                    array: Some((cols, rows, cstep, rstep)),
+                                });
+                            }
+                        }
+                        ElemKind::None => {}
+                    }
+                }
+                elem = ElemKind::None;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(GdsLibrary { dbu_per_um, cells })
+}
+
+impl GdsLibrary {
+    /// Identify unreferenced top-level cell names in deterministic order.
+    #[must_use]
+    pub fn top_cells(&self) -> Vec<String> {
+        let mut referenced: HashSet<&str> = HashSet::new();
+        for cell in self.cells.values() {
+            for r in &cell.refs {
+                referenced.insert(r.cell_name.as_str());
+            }
+        }
+        self.cells
+            .keys()
+            .filter(|name| !referenced.contains(name.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Flatten `top_cell` (or the sole top cell if `None`) with cycle checks and `--cut` rules.
+    ///
+    /// # Errors
+    /// Returns [`GdsError`] if cell is missing, cyclic, or exceeds shape budget.
+    pub fn flatten(
+        &self,
+        top_cell: Option<&str>,
+        cut_rules: &[CutRule],
+    ) -> Result<FlattenedLayout> {
+        let top_name = match top_cell {
+            Some(name) => {
+                if !self.cells.contains_key(name) {
+                    return Err(GdsError::CellNotFound(name.to_owned()));
+                }
+                name.to_owned()
+            }
+            None => {
+                let tops = self.top_cells();
+                if let Some(first) = tops.first() {
+                    first.clone()
+                } else if let Some(first) = self.cells.keys().next() {
+                    first.clone()
+                } else {
+                    return Err(GdsError::Invalid("GDS library contains no cells".into()));
+                }
+            }
+        };
+
+        let mut layers: BTreeMap<GdsLayerPair, Vec<Rect>> = BTreeMap::new();
+        let mut labels: Vec<GdsLabel> = Vec::new();
+        let mut cut_instances: Vec<CutInstance> = Vec::new();
+        let mut cut_counters: HashMap<String, usize> = HashMap::new();
+        let mut stack: Vec<String> = Vec::new();
+        let mut raw_shape_count = 0usize;
+
+        self.flatten_rec(
+            &top_name,
+            Transform::IDENTITY,
+            0,
+            cut_rules,
+            &mut stack,
+            &mut layers,
+            &mut labels,
+            &mut cut_instances,
+            &mut cut_counters,
+            &mut raw_shape_count,
+        )?;
+
+        let mut bbox: Option<Rect> = None;
+        for rects in layers.values() {
+            for &r in rects {
+                bbox = Some(bbox.map_or(r, |b| b.union(r)));
+            }
+        }
+
+        Ok(FlattenedLayout {
+            top_cell: top_name,
+            dbu_per_um: self.dbu_per_um,
+            layers,
+            labels,
+            cut_instances,
+            bbox,
+            raw_shape_count,
+        })
+    }
+
+    fn cell_bbox_local(&self, name: &str, depth: usize) -> Option<Rect> {
+        if depth > MAX_HIERARCHY_DEPTH {
+            return None;
+        }
+        let cell = self.cells.get(name)?;
+        let mut bb: Option<Rect> = None;
+        for rects in cell.shapes.values() {
+            for &r in rects {
+                bb = Some(bb.map_or(r, |b| b.union(r)));
+            }
+        }
+        for r in &cell.refs {
+            if let Some(cb) = self.cell_bbox_local(&r.cell_name, depth + 1) {
+                let tr = Transform::from_gds(r.reflect_x, r.angle_deg, r.origin);
+                let tb = tr.apply_rect(cb);
+                bb = Some(bb.map_or(tb, |b| b.union(tb)));
+            }
+        }
+        bb
+    }
+
+    fn flatten_rec(
+        &self,
+        name: &str,
+        tr: Transform,
+        depth: usize,
+        cut_rules: &[CutRule],
+        stack: &mut Vec<String>,
+        layers: &mut BTreeMap<GdsLayerPair, Vec<Rect>>,
+        labels: &mut Vec<GdsLabel>,
+        cut_instances: &mut Vec<CutInstance>,
+        cut_counters: &mut HashMap<String, usize>,
+        raw_shape_count: &mut usize,
+    ) -> Result<()> {
+        if depth > MAX_HIERARCHY_DEPTH {
+            return Err(GdsError::Budget("GDS hierarchy depth exceeded".into()));
+        }
+        if stack.iter().any(|s| s == name) {
+            return Err(GdsError::HierarchyCycle(name.to_owned()));
+        }
+        let Some(cell) = self.cells.get(name) else {
+            return Ok(()); // Unresolved external cell reference treated as empty box.
+        };
+        stack.push(name.to_owned());
+
+        let is_top = depth == 0;
+        for (&lp, rects) in &cell.shapes {
+            *raw_shape_count = raw_shape_count.saturating_add(rects.len());
+            if *raw_shape_count > MAX_FLATTENED_SHAPES {
+                return Err(GdsError::Budget(
+                    "flattened GDS shape count exceeded budget".into(),
+                ));
+            }
+            let dst = layers.entry(lp).or_default();
+            dst.reserve(rects.len());
+            for &r in rects {
+                dst.push(tr.apply_rect(r));
+            }
+        }
+        for lbl in &cell.labels {
+            labels.push(GdsLabel {
+                layer: lbl.layer,
+                at: tr.apply_point(lbl.at),
+                text: lbl.text.clone(),
+                is_top,
+            });
+        }
+
+        for r in &cell.refs {
+            let cut_match = cut_rules.iter().find(|rule| rule.matches(&r.cell_name));
+            if let Some((cols, rows, cstep, rstep)) = r.array {
+                let total = (cols as usize).saturating_mul(rows as usize);
+                if total > 1_000_000 {
+                    return Err(GdsError::Budget("AREF instance count exceeds cap".into()));
+                }
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let at = [
+                            r.origin[0] + i64::from(col) * cstep[0] + i64::from(row) * rstep[0],
+                            r.origin[1] + i64::from(col) * cstep[1] + i64::from(row) * rstep[1],
+                        ];
+                        let child_tr =
+                            tr.compose(Transform::from_gds(r.reflect_x, r.angle_deg, at));
+                        if let Some(rule) = cut_match {
+                            self.record_cut(
+                                &r.cell_name,
+                                rule,
+                                child_tr,
+                                cut_instances,
+                                cut_counters,
+                            );
+                        } else {
+                            self.flatten_rec(
+                                &r.cell_name,
+                                child_tr,
+                                depth + 1,
+                                cut_rules,
+                                stack,
+                                layers,
+                                labels,
+                                cut_instances,
+                                cut_counters,
+                                raw_shape_count,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                let child_tr = tr.compose(Transform::from_gds(r.reflect_x, r.angle_deg, r.origin));
+                if let Some(rule) = cut_match {
+                    self.record_cut(&r.cell_name, rule, child_tr, cut_instances, cut_counters);
+                } else {
+                    self.flatten_rec(
+                        &r.cell_name,
+                        child_tr,
+                        depth + 1,
+                        cut_rules,
+                        stack,
+                        layers,
+                        labels,
+                        cut_instances,
+                        cut_counters,
+                        raw_shape_count,
+                    )?;
+                }
+            }
+        }
+
+        stack.pop();
+        Ok(())
+    }
+
+    fn record_cut(
+        &self,
+        cell_name: &str,
+        rule: &CutRule,
+        tr: Transform,
+        cut_instances: &mut Vec<CutInstance>,
+        cut_counters: &mut HashMap<String, usize>,
+    ) {
+        let count = cut_counters.entry(cell_name.to_owned()).or_insert(0);
+        *count += 1;
+        let prefix = match &rule.prefix {
+            Some(p) if *count == 1 => p.clone(),
+            Some(p) => format!("{p}_{count}"),
+            None => format!("{cell_name}_{count}"),
+        };
+        let bbox = self
+            .cell_bbox_local(cell_name, 0)
+            .map_or(Rect::new(tr.tx, tr.ty, tr.tx, tr.ty), |b| tr.apply_rect(b));
+        let pin_labels = self
+            .cells
+            .get(cell_name)
+            .map(|c| {
+                c.labels
+                    .iter()
+                    .map(|l| GdsLabel {
+                        layer: l.layer,
+                        at: tr.apply_point(l.at),
+                        text: l.text.clone(),
+                        is_top: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        cut_instances.push(CutInstance {
+            cell_name: cell_name.to_owned(),
+            prefix,
+            bbox,
+            pin_labels,
+        });
+    }
+}
+
+/// Write a simple GDSII binary stream from a list of cells (useful for canonical tests
+/// and exporting test structures for external Magic/KPEX oracle verification).
+#[must_use]
+pub fn encode_gds_bytes(dbu_per_um: f64, cells: &[GdsCell]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_rec = |buf: &mut Vec<u8>, rec: u16, payload: &[u8]| {
+        let len = (4 + payload.len()) as u16;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&rec.to_be_bytes());
+        buf.extend_from_slice(payload);
+    };
+    let encode_real8 = |val: f64| -> [u8; 8] {
+        if val == 0.0 {
+            return [0u8; 8];
+        }
+        let sign = if val < 0.0 { 0x80u8 } else { 0u8 };
+        let mut v = val.abs();
+        let mut exp = 64i32;
+        while v >= 1.0 {
+            v /= 16.0;
+            exp += 1;
+        }
+        while v < 1.0 / 16.0 {
+            v *= 16.0;
+            exp -= 1;
+        }
+        let mant = (v * ((1u64 << 56) as f64)).round() as u64;
+        let mut b = [0u8; 8];
+        b[0] = sign | ((exp as u8) & 0x7F);
+        for i in 0..7 {
+            b[7 - i] = ((mant >> (i * 8)) & 0xFF) as u8;
+        }
+        b
+    };
+
+    // HEADER (v600)
+    push_rec(&mut out, 0x0002, &600i16.to_be_bytes());
+    // BGNLIB
+    push_rec(&mut out, 0x0102, &[0u8; 24]);
+    // LIBNAME
+    push_rec(&mut out, 0x0206, b"RUSTRCX\0");
+    // UNITS: user unit (1/dbu_per_um), dbu in meters (1e-6/dbu_per_um)
+    let mut units = [0u8; 16];
+    units[0..8].copy_from_slice(&encode_real8(1.0 / dbu_per_um));
+    units[8..16].copy_from_slice(&encode_real8(1e-6 / dbu_per_um));
+    push_rec(&mut out, REC_UNITS, &units);
+
+    for cell in cells {
+        push_rec(&mut out, REC_BGNSTR, &[0u8; 24]);
+        let mut name = cell.name.as_bytes().to_vec();
+        if name.len() % 2 == 1 {
+            name.push(0);
+        }
+        push_rec(&mut out, REC_STRNAME, &name);
+
+        for (&lp, rects) in &cell.shapes {
+            for &r in rects {
+                push_rec(&mut out, REC_BOUNDARY, &[]);
+                push_rec(&mut out, REC_LAYER, &lp.layer.to_be_bytes());
+                push_rec(&mut out, REC_DATATYPE, &lp.datatype.to_be_bytes());
+                let pts = [
+                    [r.lx, r.ly],
+                    [r.ux, r.ly],
+                    [r.ux, r.uy],
+                    [r.lx, r.uy],
+                    [r.lx, r.ly],
+                ];
+                let mut xy = Vec::with_capacity(40);
+                for p in pts {
+                    xy.extend_from_slice(&(p[0] as i32).to_be_bytes());
+                    xy.extend_from_slice(&(p[1] as i32).to_be_bytes());
+                }
+                push_rec(&mut out, REC_XY, &xy);
+                push_rec(&mut out, REC_ENDEL, &[]);
+            }
+        }
+        for lbl in &cell.labels {
+            push_rec(&mut out, REC_TEXT, &[]);
+            push_rec(&mut out, REC_LAYER, &lbl.layer.layer.to_be_bytes());
+            push_rec(&mut out, REC_TEXTTYPE, &lbl.layer.datatype.to_be_bytes());
+            let mut xy = Vec::with_capacity(8);
+            xy.extend_from_slice(&(lbl.at[0] as i32).to_be_bytes());
+            xy.extend_from_slice(&(lbl.at[1] as i32).to_be_bytes());
+            push_rec(&mut out, REC_XY, &xy);
+            let mut s = lbl.text.as_bytes().to_vec();
+            if s.len() % 2 == 1 {
+                s.push(0);
+            }
+            push_rec(&mut out, REC_STRING, &s);
+            push_rec(&mut out, REC_ENDEL, &[]);
+        }
+        push_rec(&mut out, REC_ENDSTR, &[]);
+    }
+    push_rec(&mut out, REC_ENDLIB, &[]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_gds_encode_decode_and_flattens() {
+        let mut cell = GdsCell {
+            name: "top_test".into(),
+            ..GdsCell::default()
+        };
+        cell.shapes
+            .entry(GdsLayerPair::new(8, 0))
+            .or_default()
+            .push(Rect::new(0, 0, 10_000, 200));
+        cell.labels.push(GdsLabel {
+            layer: GdsLayerPair::new(8, 1),
+            at: [500, 100],
+            text: "SIG_A".into(),
+            is_top: true,
+        });
+        let bytes = encode_gds_bytes(1000.0, &[cell]);
+        let lib = parse_gds_bytes(&bytes).expect("parse gds");
+        assert!((lib.dbu_per_um - 1000.0).abs() < 1e-6);
+        let flat = lib.flatten(None, &[]).expect("flatten");
+        assert_eq!(flat.top_cell, "top_test");
+        assert_eq!(
+            flat.layers[&GdsLayerPair::new(8, 0)],
+            vec![Rect::new(0, 0, 10_000, 200)]
+        );
+        assert_eq!(flat.labels.len(), 1);
+        assert_eq!(flat.labels[0].text, "SIG_A");
+    }
+}
