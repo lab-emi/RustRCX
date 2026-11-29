@@ -1,6 +1,6 @@
 # RustRCX Benchmarks & Accuracy Verification
 
-All numbers below come directly from reproducible local executions on Apple M6 (12 cores, 32 GiB RAM, macOS, `rustc 1.100.0`) captured in [benchmarks/results.json](../benchmarks/results.json) via [benchmarks/bench_vs_magic_kpex.py](../benchmarks/bench_vs_magic_kpex.py). Both **Magic 8.3.703** and **KPEX 0.10.0** were invoked strictly as black-box CLI executables over identical official foundry GDSII files (`IHP SG13G2`, `SKY130A`, `GF180MCU D`).
+All numbers below come directly from reproducible local executions on Apple M6 (12 cores, 32 GiB RAM, macOS, `rustc 1.100.0`) captured in [benchmarks/results.json](benchmarks/results.json) via [`bench_vs_magic_kpex.py`](https://github.com/lab-emi/RustRCX/blob/main/benchmarks/bench_vs_magic_kpex.py). Both **Magic 8.3.703** and **KPEX 0.10.0** were invoked strictly as black-box CLI executables over identical official foundry GDSII files (`IHP SG13G2`, `SKY130A`, `GF180MCU D`).
 
 ## 1. Feature Capability Matrix
 
@@ -14,7 +14,7 @@ All numbers below come directly from reproducible local executions on Apple M6 (
 | Multi-cut parallel via array clustering | **Yes** | Partial | No (per-cut) |
 | Built-in 3D Layered-Dielectric Finite-Volume Laplace solver | **Yes** (`3d-fd`) | No | No |
 | Built-in 3D Boundary Element Method solver | **Yes** (`3d-bem`) | No | External C++ FasterCap only |
-| $O(N)$ TICER RC reduction + $Y(j\omega)$ Frobenius error verifier | **Yes** | No | Yes |
+| `O(N)` TICER RC reduction + `Y(jω)` Frobenius error verifier | **Yes** | No | Yes |
 | Exclusion markers (`ignore`/`tie`/`ports` + custom `L/D`), `--cut`, `--exclude-net` | **Yes** | Partial | Yes |
 | Interactive GPU layout overlay (`rustrcx.overlay.v1` in `RustLayout`) | **Yes** | No | RDB static export only |
 
@@ -34,6 +34,7 @@ All numbers below come directly from reproducible local executions on Apple M6 (
 ¹ Warmed 5-run median (`5.66–10.79 ms`, internal `3.44 ms`); first uncached launch in `results.json` recorded `228.0 ms` wall due to macOS first-exec verification. Notice that on all standard cells, **RustRCX's 3D BEM solver (13–20 ms) is 14×–74× faster than Magic's and KPEX's 2.5D engines**.
 
 ### Key Notes & Fairness Observations
+
 - **SRAM memory asymmetry**: On the 30,764-MOSFET SRAM macro `RM_IHPSG13_2P_64x22_c2`, Magic extracted hierarchically without `extresist` (323 top-level MOSFETs, 5 resistors, 186 MiB RSS, 44.58 s), whereas RustRCX flattened all 209,472 shapes, recognized all **30,764 MOSFETs**, and solved full distributed 2D FVM sheet resistance (314,664 resistors) in **7.61 s** (1,099 MiB RSS). KPEX `--2.5D` timed out past the 90 s limit.
 - **GF180MCU D**: KPEX 0.10.0 failed with a KLayout LVS extraction error on `gf180mcu_fd_sc_mcu7t5v0__inv_1`, whereas RustRCX cleanly extracted both MOSFETs (`w=0.82u/l=0.60u`, `w=1.22u/l=0.50u`), distributed RC (`R=46.2 Ohm`, `C=1.085 fF`), and 3D-FD/3D-BEM capacitance matrices across all three corners.
 
@@ -55,9 +56,9 @@ All numbers below come directly from reproducible local executions on Apple M6 (
 
 | Physics Verification Test | Reference Ground Truth | Measured Result |
 | --- | --- | --- |
-| 3D-FD 2-layer stacked dielectric parallel plate | Analytical $C = \varepsilon_0 A / (d_1/\varepsilon_1 + d_2/\varepsilon_2)$ | **$< 10^{-6}$ relative error** |
-| 3D-FD Maxwell symmetry on real silicon `sg13g2_inv_1` (`70×48×40`) | $C_{ij} = C_{ji}$ | **$7.96 \times 10^{-8}\text{ fF}$ max asymmetry** |
-| 3D-BEM free-space unit cube | Classical benchmark $C / (4\pi\varepsilon_0 a) = 0.660678$ | **$< 2\%$ relative error** |
-| 2D FVM 90° L-bend metal trace | Analytical corner factor ($\approx 8.36\text{ sq}$ incl. pads) | **Within exact theoretical band (`7.8–9.0 sq`)** |
-| TICER RC reduction + $Y(j\omega)$ sweep (`1 MHz–10 GHz`) | Exact complex port admittance $Y_{\text{orig}}(j\omega)$ | **$\le 1.0\%$ relative Frobenius error** |
-| Capacitance monotonicity | Adding nearby grounded/signal conductors never decreases $C_{\text{tot}}$ | **Verified strictly monotone** |
+| 3D-FD 2-layer stacked dielectric parallel plate | Analytical `C = ε₀ A / (d₁/ε₁ + d₂/ε₂)` | **`< 1e-6` relative error** |
+| 3D-FD Maxwell symmetry on real silicon `sg13g2_inv_1` (`70×48×40`) | `C_ij = C_ji` | **`7.96e-8 fF` max asymmetry** |
+| 3D-BEM free-space unit cube | Classical benchmark `C / (4πε₀ a) = 0.660678` | **`< 2%` relative error** |
+| 2D FVM 90° L-bend metal trace | Analytical corner factor (`~8.36 sq` incl. pads) | **Within exact theoretical band (`7.8–9.0 sq`)** |
+| TICER RC reduction + `Y(jω)` sweep (`1 MHz–10 GHz`) | Exact complex port admittance `Y_orig(jω)` | **`≤ 1.0%` relative Frobenius error** |
+| Capacitance monotonicity | Adding nearby grounded/signal conductors never decreases `C_tot` | **Verified strictly monotone** |

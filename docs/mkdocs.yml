@@ -1,0 +1,76 @@
+site_name: RustRCX
+site_description: Clean-room, pure-Rust 2.5D and 3D parasitic extraction engine and electrostatic field solver suite for RustEDA.
+site_url: https://lab-emi.github.io/RustRCX/
+repo_url: https://github.com/lab-emi/RustRCX
+repo_name: lab-emi/RustRCX
+edit_uri: edit/main/docs/
+copyright: RustRCX contributors · Apache-2.0
+docs_dir: .
+site_dir: ../.work/docs-site
+exclude_docs: |
+  /mkdocs.yml
+  /requirements.txt
+strict: true
+theme:
+  name: material
+  language: en
+  logo: assets/rustrcx-logo.svg
+  favicon: assets/favicon.svg
+  font: false
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - toc.follow
+plugins:
+  - search
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+extra_css:
+  - stylesheets/rusteda.css
+validation:
+  nav:
+    omitted_files: info
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+nav:
+  - Overview: index.md
+  - Architecture: architecture.md
+  - Solvers & PDKs: solvers.md
+  - CLI & Integration: cli.md
+  - Benchmarks: benchmarks.md
