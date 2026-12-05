@@ -4,8 +4,9 @@
 
 use crate::magic_tech::{MagicExtractRules, has_blanket_placeholder_contacts};
 use crate::stack::{
-    ConductorKind, ConductorLayer, Corner, DeviceRecognitionRules, DielectricLayer, GdsLayerPair,
-    LayerPairCap, PdkKind, ProcessStack, ViaLayer,
+    BipolarRule, ConductorKind, ConductorLayer, Corner, DeviceRecognitionRules, DielectricLayer,
+    ExtendedDeviceRules, GdsLayerPair, JunctionRules, LayerPairCap, MosCapRule, PdkKind,
+    ProcessStack, ViaLayer,
 };
 
 const EPS0_AF_PER_UM: f64 = 8.854_187_817;
@@ -566,6 +567,7 @@ fn sky130a_stack(corner: Corner) -> ProcessStack {
     ];
 
     let devices = DeviceRecognitionRules {
+        extended: sky130_device_rules(),
         nwell: vec![GdsLayerPair::new(64, 20)],
         p_implant: vec![GdsLayerPair::new(94, 20)],
         n_implant: vec![GdsLayerPair::new(93, 44)],
@@ -1015,6 +1017,7 @@ fn ihp_sg13g2_stack(corner: Corner) -> ProcessStack {
     ];
 
     let devices = DeviceRecognitionRules {
+        extended: ihp_device_rules(),
         nwell: vec![GdsLayerPair::new(31, 0)],
         p_implant: vec![GdsLayerPair::new(14, 0)],
         n_implant: vec![GdsLayerPair::new(7, 0)],
@@ -1358,6 +1361,7 @@ fn gf180mcud_stack(corner: Corner) -> ProcessStack {
     ];
 
     let devices = DeviceRecognitionRules {
+        extended: gf180_device_rules(),
         nwell: vec![GdsLayerPair::new(21, 0)],
         p_implant: vec![GdsLayerPair::new(31, 0)],
         n_implant: vec![GdsLayerPair::new(32, 0)],
@@ -1392,6 +1396,185 @@ fn gf180mcud_stack(corner: Corner) -> ProcessStack {
     };
     populate_missing_pairs(&mut stack, cs);
     stack
+}
+
+fn sky130_device_rules() -> ExtendedDeviceRules {
+    let gds = GdsLayerPair::new;
+    ExtendedDeviceRules {
+        deep_nwell: vec![gds(64, 18)],
+        junction: Some(JunctionRules {
+            markers: vec![gds(81, 23)],
+            models: [
+                "sky130_fd_pr__diode_pw2nd_05v5".into(),
+                "sky130_fd_pr__diode_pd2nw_05v5".into(),
+            ],
+            hv_models: Some([
+                "sky130_fd_pr__diode_pw2nd_11v0".into(),
+                "sky130_fd_pr__diode_pd2nw_11v0".into(),
+            ]),
+        }),
+        mos_caps: vec![MosCapRule {
+            tap_active: true,
+            varactor: true,
+            in_nwell: Some(true),
+            separate_plate: true,
+            substrate_terminal: true,
+            models: [
+                "sky130_fd_pr__cap_var_lvt".into(),
+                "sky130_fd_pr__cap_var_lvt".into(),
+            ],
+            hv_models: Some([
+                "sky130_fd_pr__cap_var_hvt".into(),
+                "sky130_fd_pr__cap_var_hvt".into(),
+            ]),
+            ..MosCapRule::default()
+        }],
+        bipolar: vec![
+            BipolarRule {
+                marker: gds(82, 20),
+                emitter: None,
+                emitter_active: None,
+                base: None,
+                pnp: false,
+                ring_collector: false,
+                model: "sky130_fd_pr__npn_05v5_W1p00L1p00".into(),
+                substrate_terminal: true,
+            },
+            BipolarRule {
+                marker: gds(82, 44),
+                emitter: None,
+                emitter_active: None,
+                base: None,
+                pnp: true,
+                ring_collector: false,
+                model: "sky130_fd_pr__pnp_05v5_W0p68L0p68".into(),
+                substrate_terminal: false,
+            },
+        ],
+        ..ExtendedDeviceRules::default()
+    }
+}
+
+fn ihp_device_rules() -> ExtendedDeviceRules {
+    let gds = GdsLayerPair::new;
+    ExtendedDeviceRules {
+        deep_nwell: vec![gds(32, 0)],
+        unmarked_n_active: true,
+        junction: Some(JunctionRules {
+            markers: vec![gds(99, 31), gds(99, 30)],
+            models: ["dantenna".into(), "dpantenna".into()],
+            hv_models: None,
+        }),
+        mos_caps: vec![
+            MosCapRule {
+                label: Some("SVaricap".into()),
+                varactor: true,
+                in_nwell: Some(true),
+                separate_plate: true,
+                substrate_terminal: true,
+                models: ["sg13_hv_svaricap".into(), "sg13_hv_svaricap".into()],
+                ..MosCapRule::default()
+            },
+            MosCapRule {
+                label: Some("moscap_n".into()),
+                in_nwell: Some(false),
+                models: ["sg13_moscap_n".into(), "sg13_moscap_n".into()],
+                ..MosCapRule::default()
+            },
+            MosCapRule {
+                label: Some("moscap_p".into()),
+                in_nwell: Some(true),
+                models: ["sg13_moscap_p".into(), "sg13_moscap_p".into()],
+                ..MosCapRule::default()
+            },
+        ],
+        bipolar: vec![
+            BipolarRule {
+                marker: gds(26, 0),
+                emitter: Some(gds(33, 0)),
+                emitter_active: Some(gds(1, 20)),
+                base: Some(gds(7, 21)),
+                pnp: false,
+                ring_collector: false,
+                model: "npn13G2".into(),
+                substrate_terminal: true,
+            },
+            BipolarRule {
+                marker: gds(26, 0),
+                emitter: Some(gds(33, 0)),
+                emitter_active: Some(gds(1, 0)),
+                base: Some(gds(1, 20)),
+                pnp: false,
+                ring_collector: false,
+                model: "npn13G2l".into(),
+                substrate_terminal: true,
+            },
+            BipolarRule {
+                marker: gds(26, 0),
+                emitter: Some(gds(156, 0)),
+                emitter_active: Some(gds(1, 0)),
+                base: Some(gds(1, 20)),
+                pnp: false,
+                ring_collector: false,
+                model: "npn13G2v".into(),
+                substrate_terminal: true,
+            },
+            BipolarRule {
+                marker: gds(32, 0),
+                emitter: None,
+                emitter_active: None,
+                base: None,
+                pnp: true,
+                ring_collector: true,
+                model: "pnpMPA".into(),
+                substrate_terminal: false,
+            },
+        ],
+        ..ExtendedDeviceRules::default()
+    }
+}
+
+fn gf180_device_rules() -> ExtendedDeviceRules {
+    let gds = GdsLayerPair::new;
+    ExtendedDeviceRules {
+        pwell: vec![gds(204, 0)],
+        deep_nwell: vec![gds(12, 0)],
+        junction: Some(JunctionRules {
+            markers: vec![gds(115, 5)],
+            models: ["diode_nd2ps_03v3".into(), "diode_pd2nw_03v3".into()],
+            hv_models: Some(["diode_nd2ps_06v0".into(), "diode_pd2nw_06v0".into()]),
+        }),
+        mos_caps: vec![MosCapRule {
+            marker: Some(gds(166, 5)),
+            separate_plate: true,
+            models: ["cap_nmos_03v3".into(), "cap_pmos_03v3".into()],
+            hv_models: Some(["cap_nmos_06v0".into(), "cap_pmos_06v0".into()]),
+            ..MosCapRule::default()
+        }],
+        bipolar: vec![
+            BipolarRule {
+                marker: gds(118, 5),
+                emitter: None,
+                emitter_active: None,
+                base: None,
+                pnp: true,
+                ring_collector: false,
+                model: "pnp_05p00x05p00".into(),
+                substrate_terminal: false,
+            },
+            BipolarRule {
+                marker: gds(118, 5),
+                emitter: None,
+                emitter_active: None,
+                base: None,
+                pnp: false,
+                ring_collector: false,
+                model: "npn_05p00x05p00".into(),
+                substrate_terminal: true,
+            },
+        ],
+        ..ExtendedDeviceRules::default()
+    }
 }
 
 #[cfg(test)]

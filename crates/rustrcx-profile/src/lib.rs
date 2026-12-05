@@ -15,6 +15,7 @@ pub use openrcx_rules::{OpenRcxRules, parse_openrcx_rules};
 pub use presets::{apply_magic_rules, builtin_stack};
 pub use rc_profile::{RC_PROFILE_SCHEMA, RcProfile};
 pub use stack::{
-    ConductorKind, ConductorLayer, Corner, DeviceRecognitionRules, DielectricLayer, GdsLayerPair,
-    LayerPairCap, PdkKind, ProcessStack, ViaLayer,
+    BipolarRule, ConductorKind, ConductorLayer, Corner, DeviceRecognitionRules, DielectricLayer,
+    ExtendedDeviceRules, GdsLayerPair, JunctionRules, LayerPairCap, MosCapRule, PdkKind,
+    ProcessStack, ViaLayer,
 };

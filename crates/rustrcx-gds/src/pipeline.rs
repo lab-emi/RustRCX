@@ -84,27 +84,8 @@ impl GdsExtractionResult {
                 devices.get_mut(dev_idx),
                 self.network.nodes.get(node_id as usize),
             ) {
-                match dev {
-                    rustrcx_formats::spice::SpiceDevice::Mosfet {
-                        drain,
-                        gate,
-                        source,
-                        ..
-                    } => match pin_idx {
-                        0 => *drain = node.name.clone(),
-                        1 => *gate = node.name.clone(),
-                        2 => *source = node.name.clone(),
-                        _ => {}
-                    },
-                    rustrcx_formats::spice::SpiceDevice::Capacitor { pos, neg, .. }
-                    | rustrcx_formats::spice::SpiceDevice::Resistor { pos, neg, .. } => {
-                        match pin_idx {
-                            0 => *pos = node.name.clone(),
-                            1 => *neg = node.name.clone(),
-                            _ => {}
-                        }
-                    }
-                    rustrcx_formats::spice::SpiceDevice::Subckt { .. } => {}
+                if let Some(pin) = dev.nodes_mut().nth(usize::from(pin_idx)) {
+                    *pin = node.name.clone();
                 }
             }
         }
@@ -357,6 +338,15 @@ pub fn extract_flattened_layout(
         &config.exclude_nets,
     );
     let devices = extract_devices(&layout, stack);
+    finish_extraction(layout, devices, stack, config)
+}
+
+pub(crate) fn finish_extraction(
+    layout: ConnectedLayout,
+    devices: ExtractedDevices,
+    stack: &ProcessStack,
+    config: &GdsExtractConfig,
+) -> GdsExtractionResult {
     let mut cap25d = if config.mode.has_capacitance() {
         extract_cap_25d(&layout, stack, config.include_diagonal, config.max_hotspots)
     } else {
@@ -381,15 +371,19 @@ pub fn extract_flattened_layout(
         cap25d.coupling_ff = kept;
     }
 
-    let network = build_distributed_rc_network(
-        &layout,
-        stack,
-        &devices,
-        &cap25d,
-        config.mode.has_resistance(),
-        config.mode.keep_coupling(),
-        config.fvm_grid_max,
-    );
+    let network = if config.mode == ExtractionMode::Devices {
+        ExtractedRcNetwork::default()
+    } else {
+        build_distributed_rc_network(
+            &layout,
+            stack,
+            &devices,
+            &cap25d,
+            config.mode.has_resistance(),
+            config.mode.keep_coupling(),
+            config.fvm_grid_max,
+        )
+    };
 
     GdsExtractionResult {
         layout,

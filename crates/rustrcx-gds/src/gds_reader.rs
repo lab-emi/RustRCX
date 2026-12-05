@@ -8,7 +8,7 @@ use rustrcx_core::geom::Rect;
 use rustrcx_profile::GdsLayerPair;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 const MAX_GDS_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -274,32 +274,49 @@ fn decode_gds_str(b: &[u8]) -> String {
 /// # Errors
 /// Returns [`GdsError`] on I/O failure, size overflow, or malformed GDSII records.
 pub fn read_gds_file(path: &Path) -> Result<GdsLibrary> {
-    let raw = fs::read(path)?;
-    if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
-        let mut decoder = GzDecoder::new(raw.as_slice());
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out)?;
-        if out.len() > MAX_GDS_BYTES {
-            return Err(GdsError::Budget("decompressed GDS exceeds 2 GiB".into()));
-        }
-        parse_gds_bytes(&out)
+    read_gds_file_bounded(path, MAX_GDS_BYTES, MAX_FLATTENED_SHAPES)
+}
+
+pub(crate) fn read_gds_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    max_shapes: usize,
+) -> Result<GdsLibrary> {
+    let max_bytes = max_bytes.min(MAX_GDS_BYTES);
+    let mut raw = BufReader::new(fs::File::open(path)?);
+    let gzipped = raw.fill_buf()?.starts_with(&[0x1f, 0x8b]);
+    let mut data = Vec::new();
+    let take = max_bytes as u64 + 1;
+    if gzipped {
+        GzDecoder::new(raw).take(take).read_to_end(&mut data)?;
     } else {
-        if raw.len() > MAX_GDS_BYTES {
-            return Err(GdsError::Budget("GDS exceeds 2 GiB".into()));
-        }
-        parse_gds_bytes(&raw)
+        raw.take(take).read_to_end(&mut data)?;
     }
+    if data.len() > max_bytes {
+        return Err(GdsError::Budget("GDS input byte limit".into()));
+    }
+    parse_gds_bytes_bounded(&data, max_shapes)
 }
 
 /// Parse an in-memory GDSII byte stream into a [`GdsLibrary`].
 ///
 /// # Errors
-/// Returns [`GdsError::Invalid`] if the binary record framing is truncated or corrupt.
+/// Returns a coded error for malformed GDS, unsupported transforms or oversized input.
 pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
+    if data.len() > MAX_GDS_BYTES {
+        return Err(GdsError::Budget("GDS input byte limit".into()));
+    }
+    parse_gds_bytes_bounded(data, MAX_FLATTENED_SHAPES)
+}
+
+fn parse_gds_bytes_bounded(data: &[u8], max_shapes: usize) -> Result<GdsLibrary> {
     let mut pos = 0usize;
     let mut dbu_per_um = 1000.0f64;
     let mut cells: BTreeMap<String, GdsCell> = BTreeMap::new();
     let mut cur_cell: Option<GdsCell> = None;
+    let mut ended = false;
+    let mut shapes = 0usize;
+    let mut polygon_work = 0usize;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ElemKind {
@@ -320,6 +337,7 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
     let mut endextn = 0i64;
     let mut strans = 0u16;
     let mut angle = 0.0f64;
+    let mut magnification = 1.0;
     let mut cols = 1u32;
     let mut rows = 1u32;
     let mut sname = String::new();
@@ -329,7 +347,7 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
     while pos + 4 <= data.len() {
         let rec_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
         let rec_type = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
-        if rec_len < 4 || pos + rec_len > data.len() {
+        if rec_len < 4 || !rec_len.is_multiple_of(2) || pos + rec_len > data.len() {
             return Err(GdsError::Invalid(format!(
                 "invalid GDSII record length {rec_len} at offset {pos}"
             )));
@@ -340,11 +358,21 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
         match rec_type {
             REC_UNITS if payload.len() >= 16 => {
                 let dbu_meters = decode_gds_real8(&payload[8..16]);
-                if dbu_meters > 0.0 && dbu_meters.is_finite() {
-                    dbu_per_um = (1e-6 / dbu_meters).round().max(1.0);
+                let dbu = 1e-6 / dbu_meters;
+                if !(1.0..=1.0e9).contains(&dbu) {
+                    return Err(GdsError::Invalid("invalid GDS database unit".into()));
                 }
+                // Canonical integer DBU scales can carry GDS REAL8 roundoff.
+                dbu_per_um = if (dbu - dbu.round()).abs() <= dbu * 1.0e-12 {
+                    dbu.round()
+                } else {
+                    dbu
+                };
             }
-            REC_ENDLIB => break,
+            REC_ENDLIB => {
+                ended = true;
+                break;
+            }
             REC_BGNSTR => {
                 cur_cell = Some(GdsCell::default());
             }
@@ -354,11 +382,15 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
                 }
             }
             REC_ENDSTR => {
-                if let Some(cell) = cur_cell.take() {
-                    if !cell.name.is_empty() {
-                        cells.insert(cell.name.clone(), cell);
-                    }
+                let cell = cur_cell
+                    .take()
+                    .ok_or_else(|| GdsError::Invalid("unmatched ENDSTR".into()))?;
+                if cell.name.is_empty() || cells.contains_key(&cell.name) {
+                    return Err(GdsError::Invalid(
+                        "empty or duplicate GDS structure name".into(),
+                    ));
                 }
+                cells.insert(cell.name.clone(), cell);
             }
             REC_BOUNDARY | REC_BOX | REC_PATH | REC_TEXT | REC_SREF | REC_AREF => {
                 elem = match rec_type {
@@ -378,6 +410,7 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
                 endextn = 0;
                 strans = 0;
                 angle = 0.0;
+                magnification = 1.0;
                 cols = 1;
                 rows = 1;
                 sname.clear();
@@ -395,33 +428,60 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
             REC_STRANS if payload.len() >= 2 => {
                 strans = u16::from_be_bytes([payload[0], payload[1]]);
             }
-            REC_MAG => {}
+            REC_MAG if payload.len() == 8 => magnification = decode_gds_real8(payload),
             REC_ANGLE if payload.len() >= 8 => angle = decode_gds_real8(payload),
             REC_COLROW if payload.len() >= 4 => {
-                cols = read_i16(&payload[0..2]).max(1) as u32;
-                rows = read_i16(&payload[2..4]).max(1) as u32;
+                let dims = (read_i16(&payload[0..2]), read_i16(&payload[2..4]));
+                if dims.0 <= 0 || dims.1 <= 0 {
+                    return Err(GdsError::Invalid("invalid GDS array dimensions".into()));
+                }
+                (cols, rows) = (dims.0 as u32, dims.1 as u32);
             }
             REC_SNAME => sname = decode_gds_str(payload),
             REC_STRING => text_str = decode_gds_str(payload),
             REC_XY => {
-                for chunk in payload.as_chunks::<8>().0 {
+                let (xy_records, trailing) = payload.as_chunks::<8>();
+                if !trailing.is_empty() {
+                    return Err(GdsError::Invalid("truncated GDS coordinate".into()));
+                }
+                for chunk in xy_records {
                     let x = i64::from(read_i32(&chunk[0..4]));
                     let y = i64::from(read_i32(&chunk[4..8]));
                     xy.push([x, y]);
                 }
             }
             REC_ENDEL => {
+                if matches!(elem, ElemKind::Sref | ElemKind::Aref)
+                    && (strans & 0x0006 != 0
+                        || magnification != 1.0
+                        || angle.rem_euclid(90.0) != 0.0
+                        || sname.is_empty()
+                        || xy.len() != if elem == ElemKind::Sref { 1 } else { 3 })
+                {
+                    return Err(GdsError::Invalid(
+                        "unsupported or incomplete GDS reference transform".into(),
+                    ));
+                }
                 if let Some(cell) = cur_cell.as_mut() {
                     let lp = GdsLayerPair::new(layer, datatype);
                     match elem {
                         ElemKind::Boundary | ElemKind::Box => {
+                            polygon_work =
+                                polygon_work.saturating_add(xy.len().saturating_mul(xy.len()));
+                            if polygon_work > 200_000_000 {
+                                return Err(GdsError::Budget(
+                                    "GDS polygon decomposition work".into(),
+                                ));
+                            }
                             let rects = polygon_to_rects(&xy);
+                            shapes = admit_parsed_shapes(shapes, rects.len(), max_shapes)?;
                             if !rects.is_empty() {
                                 cell.shapes.entry(lp).or_default().extend(rects);
                             }
                         }
                         ElemKind::Path => {
                             let rects = path_to_rects(&xy, width, pathtype, bgnextn, endextn);
+                            shapes = admit_parsed_shapes(shapes, rects.len(), max_shapes)?;
                             if !rects.is_empty() {
                                 cell.shapes.entry(lp).or_default().extend(rects);
                             }
@@ -454,6 +514,15 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
                                 let origin = xy[0];
                                 let col_end = xy[1];
                                 let row_end = xy[2];
+                                for axis in 0..2 {
+                                    if (col_end[axis] - origin[axis]) % i64::from(cols) != 0
+                                        || (row_end[axis] - origin[axis]) % i64::from(rows) != 0
+                                    {
+                                        return Err(GdsError::Invalid(
+                                            "nonintegral GDS array pitch in DBU".into(),
+                                        ));
+                                    }
+                                }
                                 let cstep = [
                                     (col_end[0] - origin[0]) / i64::from(cols),
                                     (col_end[1] - origin[1]) / i64::from(cols),
@@ -480,7 +549,17 @@ pub fn parse_gds_bytes(data: &[u8]) -> Result<GdsLibrary> {
         }
     }
 
+    if !ended || cur_cell.is_some() {
+        return Err(GdsError::Invalid("truncated GDS library".into()));
+    }
     Ok(GdsLibrary { dbu_per_um, cells })
+}
+
+fn admit_parsed_shapes(count: usize, added: usize, limit: usize) -> Result<usize> {
+    count
+        .checked_add(added)
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| GdsError::Budget("GDS input shape count".into()))
 }
 
 impl GdsLibrary {
@@ -495,7 +574,9 @@ impl GdsLibrary {
         }
         self.cells
             .keys()
-            .filter(|name| !referenced.contains(name.as_str()))
+            .filter(|name| {
+                !referenced.contains(name.as_str()) && name.as_str() != "$$$CONTEXT_INFO$$$"
+            })
             .cloned()
             .collect()
     }

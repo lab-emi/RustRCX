@@ -8,8 +8,9 @@ use rustrcx_core::local::{LocalShape, inspect_shapes};
 use rustrcx_formats::overlay::EXTRACT_REPORT_SCHEMA;
 use rustrcx_formats::spice::{ExtractionMode, write_spice_subckt};
 use rustrcx_gds::{
-    CutRule, ExclusionLayerRule, ExclusionMode, GdsExtractConfig, PortLabelMode,
-    extract_flattened_layout, extract_gds_file, read_gds_file,
+    CutRule, ExclusionLayerRule, ExclusionMode, GdsError, GdsExtractConfig, HierarchicalConfig,
+    HierarchyStats, PortLabelMode, extract_flattened_layout, extract_gds_file,
+    extract_gds_file_hierarchical, read_gds_file,
 };
 use rustrcx_profile::{
     Corner, GdsLayerPair, PdkKind, apply_magic_rules, builtin_stack, parse_magic_extract,
@@ -56,9 +57,13 @@ struct ExtractGdsArgs {
     /// Parasitic solver engine (`2.5d`, `3d-fd`, `3d-bem`, `hybrid`).
     #[arg(long, default_value = "2.5d")]
     engine: String,
-    /// Extraction mode (`c`, `cc`, `r`, `rc`, `rcc`).
-    #[arg(long, default_value = "rcc")]
-    mode: String,
+    /// Extraction mode (`devices`, `c`, `cc`, `r`, `rc`, `rcc`). Defaults to `devices`
+    /// with `--hierarchical` and `rcc` otherwise.
+    #[arg(long)]
+    mode: Option<String>,
+    /// Cache cell masters and export stitched subcircuits in SPICE.
+    #[arg(long)]
+    hierarchical: bool,
     /// Port label promotion (`auto`, `top`).
     #[arg(long, default_value = "auto")]
     port_labels: String,
@@ -175,6 +180,15 @@ struct ExtractSummary {
     shapes: usize,
     vias: usize,
     mosfets: usize,
+    nmos: usize,
+    pmos: usize,
+    bipolar: usize,
+    mos_caps: usize,
+    varactors: usize,
+    diodes: usize,
+    bulk_issues: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hierarchy: Option<HierarchyStats>,
     mim_caps: usize,
     resistors_drawn: usize,
     rc_nodes: usize,
@@ -260,6 +274,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cell,
                 engine,
                 mode,
+                hierarchical,
                 port_labels,
                 magic_tech,
                 exclusion_markers,
@@ -288,8 +303,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let solver_engine = SolverEngine::parse(&engine).ok_or_else(|| {
                 format!("unsupported engine '{engine}' (use 2.5d, 3d-fd, 3d-bem, hybrid)")
             })?;
-            let ext_mode = ExtractionMode::parse(&mode)
-                .ok_or_else(|| format!("unsupported mode '{mode}' (use c, cc, r, rc, rcc)"))?;
+            let mode = mode
+                .as_deref()
+                .unwrap_or(if hierarchical { "devices" } else { "rcc" });
+            let ext_mode = ExtractionMode::parse(mode).ok_or_else(|| {
+                format!("unsupported mode '{mode}' (use devices, c, cc, r, rc, rcc)")
+            })?;
             let excl_mode = ExclusionMode::parse(&exclusion_markers)
                 .ok_or_else(|| format!("unsupported exclusion mode '{exclusion_markers}'"))?;
             let pl_mode = match port_labels.to_ascii_lowercase().as_str() {
@@ -326,7 +345,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 min_coupling_ff,
             };
 
-            let base = extract_gds_file(&gds, &stack, &cfg)?;
+            let hierarchy = if hierarchical {
+                if solver_engine != SolverEngine::Pex25d
+                    || !reduce.eq_ignore_ascii_case("none")
+                    || check_frequency_range.is_some()
+                {
+                    return Err(GdsError::Invalid(
+                        "hierarchical SPICE uses the 2.5d engine with unreduced parasitics".into(),
+                    )
+                    .into());
+                }
+                Some(extract_gds_file_hierarchical(
+                    &gds,
+                    &stack,
+                    &HierarchicalConfig {
+                        extraction: cfg.clone(),
+                        ..HierarchicalConfig::default()
+                    },
+                )?)
+            } else {
+                None
+            };
             let fd_cfg = Fd3dConfig {
                 h_min_um: fd_hmin,
                 max_axis_pts: fd_max_axis,
@@ -334,15 +373,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let bem_cfg = Bem3dConfig::default();
 
-            let (mut result, _mat3d) = refine_with_3d_solver(
-                base,
-                &stack,
-                solver_engine,
-                ext_mode,
-                &fd_cfg,
-                &bem_cfg,
-                fvm_grid_max,
-            );
+            let mut flat_result = if hierarchy.is_none() {
+                let base = extract_gds_file(&gds, &stack, &cfg)?;
+                Some(
+                    refine_with_3d_solver(
+                        base,
+                        &stack,
+                        solver_engine,
+                        ext_mode,
+                        &fd_cfg,
+                        &bem_cfg,
+                        fvm_grid_max,
+                    )
+                    .0,
+                )
+            } else {
+                None
+            };
 
             let red_mode = match reduce.to_ascii_lowercase().as_str() {
                 "none" => ReduceMode::None,
@@ -351,39 +398,56 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(format!("unsupported reduce mode '{reduce}'").into()),
             };
 
-            let orig_net = result.network.clone();
-            if !matches!(red_mode, ReduceMode::None) {
+            let orig_net = check_frequency_range
+                .as_ref()
+                .and(flat_result.as_ref())
+                .map(|r| r.network.clone());
+            if let Some(result) = &mut flat_result
+                && !matches!(red_mode, ReduceMode::None)
+            {
                 let (reduced, _rstats) = reduce_rc_network(&result.network, red_mode);
                 result.network = reduced;
             }
-
-            let admittance_check = if let Some(range) = &check_frequency_range {
-                let freqs: Vec<f64> = range
-                    .split([',', ':'])
-                    .map(|s| s.trim().parse::<f64>())
-                    .collect::<Result<_, _>>()?;
-                if freqs.len() < 2 {
-                    return Err(format!("expected at least START,STOP Hz in '{range}'").into());
-                }
-                let f0 = freqs[0];
-                let f1 = *freqs.last().unwrap_or(&f0);
-                Some(verify_admittance_sweep(
-                    &orig_net,
-                    &result.network,
-                    f0,
-                    f1,
-                    10,
-                    true,
-                    check_max_relative_error,
-                ))
+            let result = if let Some(h) = &hierarchy {
+                &h.flattened
             } else {
-                None
+                flat_result
+                    .as_ref()
+                    .ok_or_else(|| GdsError::Invalid("missing extraction result".into()))?
             };
 
+            let admittance_check =
+                if let (Some(range), Some(orig_net)) = (&check_frequency_range, &orig_net) {
+                    let freqs: Vec<f64> = range
+                        .split([',', ':'])
+                        .map(|s| s.trim().parse::<f64>())
+                        .collect::<Result<_, _>>()?;
+                    if freqs.len() < 2 {
+                        return Err(format!("expected at least START,STOP Hz in '{range}'").into());
+                    }
+                    let f0 = freqs[0];
+                    let f1 = *freqs.last().unwrap_or(&f0);
+                    Some(verify_admittance_sweep(
+                        orig_net,
+                        &result.network,
+                        f0,
+                        f1,
+                        10,
+                        true,
+                        check_max_relative_error,
+                    ))
+                } else {
+                    None
+                };
+
             if let Some(sp) = &out_spice {
-                let sub = result.to_spice_subckt(&stack.default_substrate_net);
-                let file = File::create(sp)?;
-                write_spice_subckt(&sub, BufWriter::new(file))?;
+                let out = BufWriter::new(File::create(sp)?);
+                if let Some(h) = &hierarchy {
+                    h.write_spice(out)?;
+                } else {
+                    let sub = result.to_spice_subckt(&stack.default_substrate_net);
+                    write_spice_subckt(&sub, out)?;
+                }
             }
             if let Some(sp) = &out_spef {
                 let file = File::create(sp)?;
@@ -412,6 +476,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 shapes: result.layout.shapes.len(),
                 vias: result.layout.vias.len(),
                 mosfets: result.devices.mosfet_count,
+                nmos: result.devices.nmos_count,
+                pmos: result.devices.pmos_count,
+                bipolar: result.devices.bipolar_count,
+                mos_caps: result.devices.moscap_count,
+                varactors: result.devices.varactor_count,
+                diodes: result.devices.diode_count,
+                bulk_issues: result.devices.bulk_issues.len(),
+                hierarchy: hierarchy.as_ref().map(|h| h.stats),
                 mim_caps: result.devices.mim_cap_count,
                 resistors_drawn: result.devices.resistor_count,
                 rc_nodes: result.network.nodes.len(),

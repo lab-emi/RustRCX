@@ -12,7 +12,7 @@ cargo build --release -p rustrcx-cli
 
 ### `rustrcx extract-gds`
 
-Runs the complete physical extraction pipeline: GDSII / `.gds.gz` ingestion, hierarchical flattening (with optional `--cut` blackboxing), polygon booleans, connectivity & label attachment, device extraction (MOSFET / MIM / poly resistor), 2.5D / 3D capacitance & 2D FVM sheet resistance, optional TICER reduction & $Y(j\omega)$ admittance verification, and SPICE / SPEF / overlay export.
+Reads GDSII or `.gds.gz`, derives device and conductor geometry, and resolves physical connectivity. It can also compute parasitics, reduce the RC network, and export SPICE, SPEF, or an overlay.
 
 ```sh
 rustrcx extract-gds <GDS_PATH> \
@@ -20,7 +20,7 @@ rustrcx extract-gds <GDS_PATH> \
   --corner <min|nom|max> \
   [--cell <TOP_CELL>] \
   --engine <2.5d|3d-fd|3d-bem|hybrid> \
-  --mode <c|cc|r|rc|rcc> \
+  [--mode <devices|c|cc|r|rc|rcc>] [--hierarchical] \
   [--port-labels <auto|top>] \
   [--magic-tech <PATH_TO_EXTRACT_TECH>] \
   [--exclusion-markers <ignore|tie|ports>] \
@@ -62,6 +62,33 @@ rustrcx extract-gds chip.gds --pdk ihp-sg13g2 \
   --cut "RM_IHPSG13_*=XSRAM" --exclude-net "VDD*" --exclude-net "VSS*" \
   --out-spice chip_pex.spice
 ```
+
+#### Hierarchical extraction
+
+```sh
+rustrcx --threads 4 extract-gds chip.gds \
+  --hierarchical --pdk ihp-sg13g2 --out-spice chip.cdl --json
+```
+
+Hierarchical extraction defaults to `--mode devices`. It caches channel geometry by master, stitches conductors in design coordinates, and promotes changed devices to the scope that owns the interacting masks. The SPICE writer emits `.subckt` definitions and `X` calls with the resolved port bindings. Use an explicit RC mode to solve assembled-layout parasitics with the 2.5D engine. Hierarchical export accepts complete GDS cell geometry and unreduced parasitics.
+
+Rust callers can use `rustrcx_gds::extract_gds_hierarchical` with a parsed `GdsLibrary` and `HierarchicalConfig`. The result exposes the physical netlist in `flattened`. Device and net coordinates are available through `ExtractedDevices::at_dbu` and `ExtractedNet::at_dbu`.
+
+For routed DEF data, `rustrcx_solver::calibrate_def_tech` fits a bound `RcTech` against 3D finite-difference coupons. Supply its fitted technology and crossover fringe terms to `rustrcx_core::extract::extract_cpu_calibrated`. Calibrate each process corner independently.
+
+### Phase 6A release gates
+
+```sh
+cargo test -p rustrcx-core --release --test def_extraction -- \
+  --ignored --exact routed_def_release_gate --nocapture
+cargo test -p rustrcx-core --release --test def_extraction -- \
+  --exact fitted_corners_match_held_out_3d_fd_nets_and_are_monotone --nocapture
+RUSTRCX_IHP_PDK=/path/to/ihp-sg13g2 \
+  cargo test -p rustrcx-gds --release --test sram_gate -- \
+  --ignored --exact real_ihp_sram_gate --nocapture
+```
+
+The DEF timing gate takes routed geometry through the production extraction IR and hashes its SPEF. The field gate compares held-out nets on IHP Metal1 through Metal4. The SRAM gate uses the installed dual-port macro and counts MOSFET fingers from the matching foundry CDL. Timing and RSS gates measure fresh processes.
 
 ### `rustrcx solve3d`
 

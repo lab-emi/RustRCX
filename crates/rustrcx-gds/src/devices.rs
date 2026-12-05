@@ -1,12 +1,16 @@
 //! Clean-room device recognition directly from GDSII derived layers and
 //! extracted nets: MOSFETs (W/L/AS/AD/PS/PD/NF/bulk), MIM caps, and poly resistors.
 
-use crate::connectivity::{ConnectedLayout, RectGrid};
+mod extended;
+
+use crate::bulk::{BulkCheckIssue, BulkCheckKind, Rail, center, rail};
+use crate::connectivity::ConnectedLayout;
 use crate::poly::intersect_rects;
+use crate::spatial::RectIndex;
+use rustc_hash::FxHashMap;
 use rustrcx_core::geom::Rect;
 use rustrcx_formats::spice::SpiceDevice;
 use rustrcx_profile::ProcessStack;
-use std::collections::BTreeMap;
 
 /// Recognized device terminal attachment point for distributed RC extraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,25 +55,64 @@ fn channel_edge_strip(diff: Rect, gate: Rect) -> Rect {
 }
 
 /// Extracted devices and their exact physical contact patches.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExtractedDevices {
     pub devices: Vec<SpiceDevice>,
     pub terminals: Vec<DeviceTerminal>,
+    /// Device body geometry in GDS DBU, indexed like `devices`.
+    pub bounds: Vec<Rect>,
     pub mosfet_count: usize,
+    pub nmos_count: usize,
+    pub pmos_count: usize,
+    pub bipolar_count: usize,
+    pub moscap_count: usize,
+    pub varactor_count: usize,
+    pub diode_count: usize,
+    pub bulk_issues: Vec<BulkCheckIssue>,
     pub mim_cap_count: usize,
     pub resistor_count: usize,
 }
 
-/// Recognize MOSFETs, MIM capacitors, and poly resistors from [`ConnectedLayout`].
+/// Cached channel geometry in design DBU. Global stitching verifies the
+/// terminal footprints before using master parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct MosSeed {
+    pub sides: [Rect; 2],
+    pub w_um: f64,
+    pub l_um: f64,
+}
+
+impl ExtractedDevices {
+    /// A device's representative coordinate in the original GDS DBU.
+    #[must_use]
+    pub fn at_dbu(&self, index: usize) -> Option<[i64; 2]> {
+        self.bounds.get(index).copied().map(center)
+    }
+}
+
+/// Recognize drawn devices on the connected layout.
 #[must_use]
 pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> ExtractedDevices {
-    let mut out = ExtractedDevices::default();
+    extract_with_mos_cache(layout, stack, &FxHashMap::default(), &mut |_, _| {})
+}
+
+pub(crate) fn extract_with_mos_cache(
+    layout: &ConnectedLayout,
+    stack: &ProcessStack,
+    seeds: &FxHashMap<Rect, MosSeed>,
+    record_match: &mut impl FnMut(Rect, bool),
+) -> ExtractedDevices {
+    let mut out = ExtractedDevices {
+        bulk_issues: layout.wells.issues.clone(),
+        ..ExtractedDevices::default()
+    };
+    let mut reported_bulk = vec![false; layout.wells.regions.len()];
+    let caps = extended::find_caps(layout, stack);
     let dbu = layout.dbu_per_um;
     let inv_dbu = 1.0 / dbu;
     let inv_dbu2 = inv_dbu * inv_dbu;
     let rules = &stack.devices;
 
-    let grid_cell = (dbu * 4.0).round().max(100.0) as i64;
     let net_name = |nid: u32| layout.nets[nid as usize].name.clone();
 
     // 1. MOSFET extraction from `gate_rects = poly & diff \ poly_res`.
@@ -78,19 +121,17 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
             && diff_layer < layout.shapes_by_layer.len()
             && poly_layer < layout.shapes_by_layer.len()
         {
-            let diff_pairs: Vec<(u32, Rect)> = layout.shapes_by_layer[diff_layer]
+            let diff_pairs = layout.shapes_by_layer[diff_layer]
                 .iter()
-                .map(|&id| (id, layout.shapes[id as usize].rect))
-                .collect();
-            let poly_pairs: Vec<(u32, Rect)> = layout.shapes_by_layer[poly_layer]
+                .map(|&id| (id, layout.shapes[id as usize].rect));
+            let poly_pairs = layout.shapes_by_layer[poly_layer]
                 .iter()
-                .map(|&id| (id, layout.shapes[id as usize].rect))
-                .collect();
-            let diff_grid = RectGrid::build(&diff_pairs, grid_cell);
-            let poly_grid = RectGrid::build(&poly_pairs, grid_cell);
+                .map(|&id| (id, layout.shapes[id as usize].rect));
+            let diff_grid = RectIndex::new(diff_pairs);
+            let poly_grid = RectIndex::new(poly_pairs);
 
             // Track total area/perimeter of each diffusion shape so multi-finger S/D splits cleanly.
-            let mut diff_finger_count: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut diff_finger_count = vec![0u32; layout.shapes.len()];
             struct RawMos {
                 is_pmos: bool,
                 is_hv: bool,
@@ -105,11 +146,23 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                 l_um: f64,
             }
 
-            let mut raw_mos: Vec<RawMos> = Vec::new();
+            let index = |rects: &[Rect]| {
+                RectIndex::new(rects.iter().enumerate().map(|(i, &r)| (i as u32, r)))
+            };
+            let well_index = index(&layout.nwell_rects);
+            let implant_index = index(&layout.p_implant_rects);
+            let hv_index = index(&layout.hv_marker_rects);
+            let guard_index = index(&layout.cap_guards);
+            let mut raw_mos: Vec<RawMos> = Vec::with_capacity(layout.gate_rects.len());
             let mut hits = Vec::new();
+            let mut left_right = Vec::new();
+            let mut bottom_top = Vec::new();
 
             for &gate in &layout.gate_rects {
-                if !gate.has_area() {
+                if !gate.has_area()
+                    || caps.contains_key(&gate)
+                    || crate::bulk::indexed_overlap(&guard_index, &layout.cap_guards, gate)
+                {
                     continue;
                 }
                 // Find touching poly shape (gives gate net).
@@ -123,40 +176,61 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                 };
                 let gate_net = layout.shapes[gate_shape as usize].net;
 
-                // Find diffusion shapes touching opposite sides of `gate`.
+                // A cached channel with exactly its two diffusion footprints
+                // can be instantiated without resolving candidate edge pairs.
                 diff_grid.query(gate, &mut hits);
-                let mut left_right = Vec::new();
-                let mut bottom_top = Vec::new();
-                for &did in &hits {
-                    let dr = layout.shapes[did as usize].rect;
-                    if !dr.touches(gate) || dr.overlaps(gate) {
-                        continue;
+                hits.retain(|&id| {
+                    let r = layout.shapes[id as usize].rect;
+                    !r.overlaps(gate)
+                        && (r.ux.min(gate.ux) > r.lx.max(gate.lx)
+                            || r.uy.min(gate.uy) > r.ly.max(gate.ly))
+                });
+                let cached = seeds.get(&gate).filter(|seed| {
+                    if let &[a, b] = hits.as_slice() {
+                        let (a, b) = (
+                            layout.shapes[a as usize].rect,
+                            layout.shapes[b as usize].rect,
+                        );
+                        [a, b] == seed.sides || [b, a] == seed.sides
+                    } else {
+                        false
                     }
-                    let y_ov = dr.uy.min(gate.uy) - dr.ly.max(gate.ly);
-                    let x_ov = dr.ux.min(gate.ux) - dr.lx.max(gate.lx);
-                    if y_ov > 0 && (dr.ux == gate.lx || dr.lx == gate.ux) {
-                        left_right.push((did, y_ov));
-                    } else if x_ov > 0 && (dr.uy == gate.ly || dr.ly == gate.uy) {
-                        bottom_top.push((did, x_ov));
-                    }
-                }
-
-                let (sd1_shape, sd2_shape, w_dbu, l_dbu) = if left_right.len() >= 2 {
-                    let w = left_right[0].1.min(left_right[1].1);
-                    (left_right[0].0, left_right[1].0, w, gate.width())
-                } else if bottom_top.len() >= 2 {
-                    let w = bottom_top[0].1.min(bottom_top[1].1);
-                    (bottom_top[0].0, bottom_top[1].0, w, gate.height())
+                });
+                let (sd1_shape, sd2_shape, w_um, l_um) = if let Some(seed) = cached {
+                    (hits[0], hits[1], seed.w_um, seed.l_um)
                 } else {
-                    continue;
+                    left_right.clear();
+                    bottom_top.clear();
+                    for &did in &hits {
+                        let dr = layout.shapes[did as usize].rect;
+                        let y_ov = dr.uy.min(gate.uy) - dr.ly.max(gate.ly);
+                        let x_ov = dr.ux.min(gate.ux) - dr.lx.max(gate.lx);
+                        if y_ov > 0 && (dr.ux == gate.lx || dr.lx == gate.ux) {
+                            left_right.push((did, y_ov));
+                        } else if x_ov > 0 && (dr.uy == gate.ly || dr.ly == gate.uy) {
+                            bottom_top.push((did, x_ov));
+                        }
+                    }
+                    let (a, b, w, l) = if let [(a, aw), (b, bw), ..] = left_right.as_slice() {
+                        (*a, *b, *aw.min(bw), gate.width())
+                    } else if let [(a, aw), (b, bw), ..] = bottom_top.as_slice() {
+                        (*a, *b, *aw.min(bw), gate.height())
+                    } else {
+                        continue;
+                    };
+                    (a, b, w as f64 * inv_dbu, l as f64 * inv_dbu)
                 };
 
-                let is_pmos = layout.nwell_rects.iter().any(|w| w.overlaps(gate))
-                    || layout.p_implant_rects.iter().any(|p| p.overlaps(gate));
-                let is_hv = layout.hv_marker_rects.iter().any(|h| h.overlaps(gate));
+                let overlaps = |index: &RectIndex, shapes: &[Rect]| {
+                    crate::bulk::indexed_overlap(index, shapes, gate)
+                };
+                let is_pmos = overlaps(&well_index, &layout.nwell_rects)
+                    || overlaps(&implant_index, &layout.p_implant_rects);
+                let is_hv = overlaps(&hv_index, &layout.hv_marker_rects);
+                record_match(gate, cached.is_some());
 
-                *diff_finger_count.entry(sd1_shape).or_insert(0) += 1;
-                *diff_finger_count.entry(sd2_shape).or_insert(0) += 1;
+                diff_finger_count[sd1_shape as usize] += 1;
+                diff_finger_count[sd2_shape as usize] += 1;
 
                 raw_mos.push(RawMos {
                     is_pmos,
@@ -168,28 +242,10 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                     sd2_shape,
                     sd2_net: layout.shapes[sd2_shape as usize].net,
                     gate_rect: gate,
-                    w_um: w_dbu as f64 * inv_dbu,
-                    l_um: l_dbu as f64 * inv_dbu,
+                    w_um,
+                    l_um,
                 });
             }
-
-            // Detect well/bulk nets (VDD for nwell/PMOS, VSS/substrate for NMOS).
-            let vdd_net = layout
-                .nets
-                .iter()
-                .find(|n| {
-                    let up = n.name.to_ascii_uppercase();
-                    up == "VDD" || up == "VPWR" || up == "DVDD" || up == "VCC"
-                })
-                .map_or_else(|| "VDD".to_owned(), |n| n.name.clone());
-            let vss_net = layout
-                .nets
-                .iter()
-                .find(|n| {
-                    let up = n.name.to_ascii_uppercase();
-                    up == "VSS" || up == "VGND" || up == "GND" || up == "SUB" || up == "DVSS"
-                })
-                .map_or_else(|| stack.default_substrate_net.clone(), |n| n.name.clone());
 
             for (idx, m) in raw_mos.iter().enumerate() {
                 let model = match (m.is_pmos, m.is_hv) {
@@ -198,15 +254,38 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                     (false, true) => rules.nmos_hv_model.clone(),
                     (true, true) => rules.pmos_hv_model.clone(),
                 };
-                let bulk = if m.is_pmos {
-                    vdd_net.clone()
-                } else {
-                    vss_net.clone()
-                };
+                let region_id = layout.wells.region(m.gate_rect, m.is_pmos);
+                let well = &layout.wells.regions[region_id];
+                let bulk = net_name(well.net);
+                let wanted = if m.is_pmos { Rail::Power } else { Rail::Ground };
+                if !reported_bulk[region_id] {
+                    let issue = if well.taps.is_empty() {
+                        Some(BulkCheckKind::FloatingWell)
+                    } else if layout.nets[well.net as usize]
+                        .label_pins
+                        .iter()
+                        .any(|(_, _, label)| rail(label).is_some_and(|r| r != wanted))
+                    {
+                        Some(BulkCheckKind::WrongRail)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = issue {
+                        out.bulk_issues.push(BulkCheckIssue {
+                            kind,
+                            region: region_id,
+                            nwell: m.is_pmos,
+                            at_dbu: center(m.gate_rect),
+                            device: Some(out.devices.len()),
+                            nets: vec![bulk.clone()],
+                        });
+                    }
+                    reported_bulk[region_id] = true;
+                }
                 let r1 = layout.shapes[m.sd1_shape as usize].rect;
                 let r2 = layout.shapes[m.sd2_shape as usize].rect;
-                let f1 = (*diff_finger_count.get(&m.sd1_shape).unwrap_or(&1)).max(1) as f64;
-                let f2 = (*diff_finger_count.get(&m.sd2_shape).unwrap_or(&1)).max(1) as f64;
+                let f1 = f64::from(diff_finger_count[m.sd1_shape as usize].max(1));
+                let f2 = f64::from(diff_finger_count[m.sd2_shape as usize].max(1));
                 let ad_um2 = (r1.area_u128() as f64 * inv_dbu2) / f1;
                 let as_um2 = (r2.area_u128() as f64 * inv_dbu2) / f2;
                 let pd_um = (2.0 * (r1.width() + r1.height()) as f64 * inv_dbu) / f1;
@@ -254,7 +333,10 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                     nf: 1,
                     m: 1,
                 });
+                out.bounds.push(m.gate_rect);
                 out.mosfet_count += 1;
+                out.nmos_count += usize::from(!m.is_pmos);
+                out.pmos_count += usize::from(m.is_pmos);
             }
         }
     }
@@ -321,6 +403,7 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                             w_um: ov.width() as f64 * inv_dbu,
                             l_um: ov.height() as f64 * inv_dbu,
                         });
+                        out.bounds.push(*ov);
                         out.mim_cap_count += 1;
                     }
                 }
@@ -331,11 +414,10 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
     // 3. Poly resistor recognition (`poly_res_rects` touching two poly terminals).
     if let Some(poly_layer) = rules.poly_layer {
         if !layout.poly_res_rects.is_empty() && poly_layer < layout.shapes_by_layer.len() {
-            let poly_pairs: Vec<(u32, Rect)> = layout.shapes_by_layer[poly_layer]
+            let poly_pairs = layout.shapes_by_layer[poly_layer]
                 .iter()
-                .map(|&id| (id, layout.shapes[id as usize].rect))
-                .collect();
-            let poly_grid = RectGrid::build(&poly_pairs, grid_cell);
+                .map(|&id| (id, layout.shapes[id as usize].rect));
+            let poly_grid = RectIndex::new(poly_pairs);
             let mut hits = Vec::new();
             for (idx, &rb) in layout.poly_res_rects.iter().enumerate() {
                 poly_grid.query(rb, &mut hits);
@@ -360,11 +442,15 @@ pub fn extract_devices(layout: &ConnectedLayout, stack: &ProcessStack) -> Extrac
                         w_um,
                         l_um,
                     });
+                    out.bounds.push(rb);
                     out.resistor_count += 1;
                 }
             }
         }
     }
 
+    extended::emit_caps(&mut out, layout, stack, caps);
+    extended::emit_diodes(&mut out, layout, stack);
+    extended::emit_bipolar(&mut out, layout, stack);
     out
 }

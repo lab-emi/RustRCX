@@ -1,8 +1,10 @@
 //! Spatial-sweep connectivity extraction, GDS label/pin attachment, and
 //! exclusion marker / net-exclusion handling.
 
+use crate::bulk::{BulkCheckIssue, BulkCheckKind, WellTopology, center, rail};
 use crate::gds_reader::{FlattenedLayout, GdsLabel, glob_match};
 use crate::poly::{intersect_rects, subtract_rect_sets, union_rects};
+use crate::spatial::RectIndex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rustrcx_core::geom::Rect;
@@ -79,7 +81,7 @@ pub struct ViaConnection {
 }
 
 /// Extracted net metadata.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtractedNet {
     pub id: u32,
     pub name: String,
@@ -87,6 +89,17 @@ pub struct ExtractedNet {
     pub is_excluded: bool,
     pub bbox: Option<Rect>,
     pub label_pins: Vec<(usize, [i64; 2], String)>,
+}
+
+impl ExtractedNet {
+    /// Representative GDS coordinate for cross-probing, preferring a pin label.
+    #[must_use]
+    pub fn at_dbu(&self) -> Option<[i64; 2]> {
+        self.label_pins.first().map(|p| p.1).or_else(|| {
+            self.bbox
+                .map(|b| [b.lx.midpoint(b.ux), b.ly.midpoint(b.uy)])
+        })
+    }
 }
 
 /// Complete connected physical database built from a [`FlattenedLayout`] and [`ProcessStack`].
@@ -104,6 +117,13 @@ pub struct ConnectedLayout {
     pub nets: Vec<ExtractedNet>,
     /// Raw gate intersections (`poly & diff \ poly_res`) for MOSFET recognition.
     pub gate_rects: Vec<Rect>,
+    pub(crate) wells: WellTopology,
+    pub(crate) extended_masks: BTreeMap<GdsLayerPair, Vec<Rect>>,
+    pub(crate) cap_domains: Vec<(Rect, String)>,
+    pub(crate) cap_guards: Vec<Rect>,
+    pub(crate) contacted: Vec<bool>,
+    pub(crate) bipolar_contacts: Vec<Rect>,
+    pub(crate) hvt_rects: Vec<Rect>,
     /// Raw `nwell` merged rectangles for PMOS/NMOS classification.
     pub nwell_rects: Vec<Rect>,
     /// Raw `p_implant`, `n_implant`, `hv_marker`, `poly_res_marker` merged rectangles.
@@ -116,20 +136,20 @@ pub struct ConnectedLayout {
 }
 
 /// Disjoint-Set Union (path compression + union by rank).
-struct Dsu {
+pub(crate) struct Dsu {
     parent: Vec<u32>,
     rank: Vec<u8>,
 }
 
 impl Dsu {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             parent: (0..n as u32).collect(),
             rank: vec![0; n],
         }
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
+    pub(crate) fn find(&mut self, mut x: u32) -> u32 {
         let mut root = x;
         while self.parent[root as usize] != root {
             root = self.parent[root as usize];
@@ -142,7 +162,7 @@ impl Dsu {
         root
     }
 
-    fn union(&mut self, a: u32, b: u32) {
+    pub(crate) fn union(&mut self, a: u32, b: u32) {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
@@ -156,56 +176,6 @@ impl Dsu {
             self.parent[rb as usize] = ra;
             self.rank[ra as usize] = self.rank[ra as usize].saturating_add(1);
         }
-    }
-}
-
-/// Simple uniform spatial hash grid for fast closed/strict rectangle queries.
-pub(crate) struct RectGrid {
-    cell: i64,
-    bins: FxHashMap<(i64, i64), Vec<u32>>,
-}
-
-impl RectGrid {
-    pub(crate) fn build(rects: &[(u32, Rect)], cell: i64) -> Self {
-        let cell = cell.max(1);
-        let mut bins: FxHashMap<(i64, i64), Vec<u32>> = FxHashMap::default();
-        for &(id, r) in rects {
-            let x0 = r.lx.div_euclid(cell);
-            let x1 = r.ux.div_euclid(cell);
-            let y0 = r.ly.div_euclid(cell);
-            let y1 = r.uy.div_euclid(cell);
-            // Cap pathological giant shapes (e.g., global well) to avoid bin blowup.
-            if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 4096 {
-                bins.entry((i64::MIN, i64::MIN)).or_default().push(id);
-                continue;
-            }
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    bins.entry((x, y)).or_default().push(id);
-                }
-            }
-        }
-        Self { cell, bins }
-    }
-
-    pub(crate) fn query(&self, r: Rect, out: &mut Vec<u32>) {
-        out.clear();
-        if let Some(oversized) = self.bins.get(&(i64::MIN, i64::MIN)) {
-            out.extend_from_slice(oversized);
-        }
-        let x0 = r.lx.div_euclid(self.cell);
-        let x1 = r.ux.div_euclid(self.cell);
-        let y0 = r.ly.div_euclid(self.cell);
-        let y1 = r.uy.div_euclid(self.cell);
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some(list) = self.bins.get(&(x, y)) {
-                    out.extend_from_slice(list);
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
     }
 }
 
@@ -259,13 +229,111 @@ pub fn extract_connectivity(
     let n_implant_rects = gather_gds_layers(flat, &stack.devices.n_implant);
     let hv_marker_rects = gather_gds_layers(flat, &stack.devices.hv_marker);
     let poly_res_rects = gather_gds_layers(flat, &stack.devices.poly_res_marker);
+    let hvt_rects = gather_gds_layers(flat, &stack.devices.hvt_marker);
+    let extended_masks: BTreeMap<_, _> = stack
+        .devices
+        .extended
+        .masks()
+        .filter_map(|m| flat.layers.get(&m).map(|rects| (m, union_rects(rects))))
+        .collect();
+    let mut cap_domains = Vec::new();
+    let mut cap_guards = Vec::new();
+    if let Some(active) = stack.devices.diff_layer.filter(|&active| active < n_layers) {
+        let recognition_labels: Vec<_> = flat
+            .labels
+            .iter()
+            .filter(|l| {
+                stack.devices.extended.mos_caps.iter().any(|c| {
+                    c.label
+                        .as_ref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(l.text.trim()))
+                })
+            })
+            .collect();
+        if !recognition_labels.is_empty() {
+            let conductor = &stack.conductors[active];
+            let regions: Vec<_> = conductor
+                .gds_drawing
+                .iter()
+                .chain(&conductor.gds_pin)
+                .filter_map(|m| flat.layers.get(m))
+                .flatten()
+                .copied()
+                .collect();
+            let index = crate::bulk::index_rects(&regions);
+            let implant_index = crate::bulk::index_rects(&p_implant_rects);
+            let mut near = Vec::new();
+            for label in recognition_labels {
+                let [x, y] = label.at;
+                index.query(Rect::new(x, y, x, y), &mut near);
+                if let Some(&id) = near
+                    .iter()
+                    .max_by_key(|&&id| regions[id as usize].area_u128())
+                {
+                    let body = regions[id as usize];
+                    cap_domains.push((body, label.text.clone()));
+                    if stack.devices.extended.mos_caps.iter().any(|rule| {
+                        rule.varactor
+                            && rule
+                                .label
+                                .as_ref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(label.text.trim()))
+                    }) {
+                        // The P+ active fingers adjoining the labeled N-active
+                        // plate are guard taps. Poly bus overlap there is not
+                        // a transistor channel.
+                        index.visit(body, |guard| {
+                            let shape = regions[guard as usize];
+                            let shared_edge = shape.lx.max(body.lx) < shape.ux.min(body.ux)
+                                || shape.ly.max(body.ly) < shape.uy.min(body.uy);
+                            if guard != id
+                                && shared_edge
+                                && crate::bulk::indexed_overlap(
+                                    &implant_index,
+                                    &p_implant_rects,
+                                    shape,
+                                )
+                            {
+                                cap_guards.push(shape);
+                            }
+                            true
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     let gate_rects = match (stack.devices.diff_layer, stack.devices.poly_layer) {
         (Some(di), Some(pi)) if di < n_layers && pi < n_layers => {
             let active_poly = subtract_rect_sets(&raw_by_layer[pi], &poly_res_rects);
             let gates = intersect_rects(&raw_by_layer[di], &active_poly);
             if !gates.is_empty() {
-                raw_by_layer[di] = subtract_rect_sets(&raw_by_layer[di], &gates);
+                let accum: Vec<_> = cap_domains
+                    .iter()
+                    .filter_map(|(r, label)| {
+                        stack
+                            .devices
+                            .extended
+                            .mos_caps
+                            .iter()
+                            .any(|rule| {
+                                rule.varactor
+                                    && rule
+                                        .label
+                                        .as_ref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(label.trim()))
+                            })
+                            .then_some(*r)
+                    })
+                    .collect();
+                let base_gates = if accum.is_empty() {
+                    None
+                } else {
+                    Some(subtract_rect_sets(&gates, &accum))
+                };
+                raw_by_layer[di] =
+                    subtract_rect_sets(&raw_by_layer[di], base_gates.as_deref().unwrap_or(&gates));
             }
             // Also split poly resistor body out of conducting poly so terminals stay distinct.
             if !poly_res_rects.is_empty() {
@@ -328,41 +396,44 @@ pub fn extract_connectivity(
         }
     }
 
-    let grid_cell = (flat.dbu_per_um * 4.0).round().max(100.0) as i64;
-    let grids: Vec<RectGrid> = (0..n_layers)
+    let grids: Vec<RectIndex> = (0..n_layers)
         .into_par_iter()
         .map(|li| {
-            let pairs: Vec<(u32, Rect)> = shapes_by_layer[li]
-                .iter()
-                .map(|&id| (id, shapes[id as usize].rect))
-                .collect();
-            RectGrid::build(&pairs, grid_cell)
+            RectIndex::new(
+                shapes_by_layer[li]
+                    .iter()
+                    .map(|&id| (id, shapes[id as usize].rect)),
+            )
         })
         .collect();
 
     // 5. Same-layer touching connectivity (builds both single-layer islands and net DSU).
     let mut island_dsu = Dsu::new(shapes.len());
     let mut net_dsu = Dsu::new(shapes.len());
-    let mut buf = Vec::new();
     for li in 0..n_layers {
         let grid = &grids[li];
         for &id in &shapes_by_layer[li] {
             let r = shapes[id as usize].rect;
-            grid.query(r, &mut buf);
-            for &other in &buf {
-                if other <= id {
-                    continue;
-                }
-                if r.touches(shapes[other as usize].rect) {
+            grid.visit(r, |other| {
+                if other > id {
                     island_dsu.union(id, other);
                     net_dsu.union(id, other);
                 }
-            }
+                true
+            });
         }
     }
 
     // 6. Vertical connectivity across all via/contact cut layers.
+    let collect_bipolar = stack
+        .devices
+        .extended
+        .bipolar
+        .iter()
+        .any(|r| r.emitter.is_some() && extended_masks.contains_key(&r.marker));
+    let mut bipolar_contacts = Vec::new();
     let mut raw_vias: Vec<ViaConnection> = Vec::new();
+    let mut contacted = vec![false; shapes.len()];
     let mut low_hits = Vec::new();
     let mut high_hits = Vec::new();
     let inv_dbu2 = 1.0 / (flat.dbu_per_um * flat.dbu_per_um);
@@ -372,6 +443,14 @@ pub fn extract_connectivity(
             continue;
         }
         let cuts = gather_gds_layers(flat, &via_def.gds_cut);
+        if collect_bipolar
+            && stack
+                .devices
+                .diff_layer
+                .is_some_and(|diff| via_def.lower_layers.contains(&diff))
+        {
+            bipolar_contacts.extend_from_slice(&cuts);
+        }
         for cut in cuts {
             grids[via_def.upper_layer].query(cut, &mut high_hits);
             high_hits.retain(|&id| shapes[id as usize].rect.overlaps(cut));
@@ -392,6 +471,7 @@ pub fn extract_connectivity(
                 for &lo_id in &low_hits {
                     if shapes[lo_id as usize].rect.overlaps(cut) {
                         net_dsu.union(lo_id, upper_id);
+                        contacted[lo_id as usize] = true;
                         if found_lower.is_none() {
                             found_lower = Some(lo_id);
                         }
@@ -413,6 +493,71 @@ pub fn extract_connectivity(
                     net: 0,
                     cut_count: count,
                 });
+            }
+        }
+    }
+
+    // Resolve physical label sites before wells merge contacted islands.
+    let mut label_sites = Vec::new();
+    let mut root_labels = FxHashMap::<u32, Vec<&GdsLabel>>::default();
+    let mut buf = Vec::new();
+    for lbl in &flat.labels {
+        if let Some(li) = stack.conductor_for_label(lbl.layer) {
+            let pt = Rect::new(lbl.at[0], lbl.at[1], lbl.at[0], lbl.at[1]);
+            grids[li].query(pt, &mut buf);
+            if let Some(&sid) = buf.first() {
+                label_sites.push((li, sid, lbl));
+                if lbl.is_top || rail(&lbl.text).is_some() {
+                    root_labels.entry(net_dsu.find(sid)).or_default().push(lbl);
+                }
+            }
+        }
+    }
+    drop(grids);
+    let mut wells = WellTopology::new(&nwell_rects, &extended_masks, &stack.devices, flat.bbox);
+    wells.locate_orphan_bodies(&gate_rects, &p_implant_rects);
+    wells.collect_taps(
+        &shapes,
+        &contacted,
+        &gate_rects,
+        &p_implant_rects,
+        &n_implant_rects,
+        &extended_masks,
+        &stack.devices,
+    );
+    for (id, w) in wells.regions.iter().enumerate() {
+        let mut bias: BTreeMap<&str, u32> = BTreeMap::new();
+        for &tap in &w.taps {
+            let root = net_dsu.find(tap);
+            for label in root_labels.get(&root).into_iter().flatten() {
+                bias.insert(label.text.as_str(), root);
+            }
+        }
+        let mut roots = bias.values();
+        let different_roots = roots
+            .next()
+            .is_some_and(|first| roots.any(|root| root != first));
+        let opposite_rails = bias
+            .keys()
+            .any(|s| rail(s) == Some(crate::bulk::Rail::Power))
+            && bias
+                .keys()
+                .any(|s| rail(s) == Some(crate::bulk::Rail::Ground));
+        if bias.len() > 1 && (different_roots || opposite_rails) {
+            wells.issues.push(BulkCheckIssue {
+                kind: BulkCheckKind::WellShort,
+                region: id,
+                nwell: w.nwell,
+                at_dbu: center(shapes[w.taps[0] as usize].rect),
+                device: None,
+                nets: bias.keys().map(|&s| s.to_owned()).collect(),
+            });
+        }
+    }
+    for w in &wells.regions {
+        if let Some((&first, rest)) = w.taps.split_first() {
+            for &tap in rest {
+                net_dsu.union(first, tap);
             }
         }
     }
@@ -465,22 +610,12 @@ pub fn extract_connectivity(
     // Map labels to nets using spatial lookup on matching conductor layer.
     let has_top_labels = flat.labels.iter().any(|l| l.is_top);
     let mut label_hits: BTreeMap<u32, Vec<&GdsLabel>> = BTreeMap::new();
-    for lbl in &flat.labels {
-        let Some(li) = stack.conductor_for_label(lbl.layer) else {
-            continue;
-        };
-        let pt_rect = Rect::new(lbl.at[0], lbl.at[1], lbl.at[0], lbl.at[1]);
-        grids[li].query(pt_rect, &mut buf);
-        for &sid in &buf {
-            if shapes[sid as usize].rect.contains_point(lbl.at) {
-                let nid = shapes[sid as usize].net;
-                label_hits.entry(nid).or_default().push(lbl);
-                nets[nid as usize]
-                    .label_pins
-                    .push((li, lbl.at, lbl.text.clone()));
-                break;
-            }
-        }
+    for (li, sid, lbl) in label_sites {
+        let nid = shapes[sid as usize].net;
+        label_hits.entry(nid).or_default().push(lbl);
+        nets[nid as usize]
+            .label_pins
+            .push((li, lbl.at, lbl.text.clone()));
     }
 
     // Assign deterministic unique names to nets from labels (top labels win).
@@ -493,15 +628,55 @@ pub fn extract_connectivity(
             PortLabelMode::Auto => chosen.is_top || !has_top_labels,
         };
         let base = sanitize_net_name(&chosen.text);
-        let final_name = if used_names.insert(base.clone()) {
-            base
-        } else {
-            let unique = format!("{base}__{nid}");
-            used_names.insert(unique.clone());
-            unique
-        };
+        let final_name = unique_net_name(base, nid, &mut used_names);
         nets[nid as usize].name = final_name;
         nets[nid as usize].is_port = promote_port;
+    }
+
+    for net in nets.iter_mut().filter(|n| n.label_pins.is_empty()) {
+        net.name = unique_net_name(std::mem::take(&mut net.name), net.id, &mut used_names);
+    }
+
+    // Preserve isolated body nodes for LVS, including a physically floating well.
+    for (id, well) in wells.regions.iter_mut().enumerate() {
+        well.net = if let Some(&tap) = well.taps.first() {
+            shapes[tap as usize].net
+        } else if well.bbox.is_some() {
+            let nid = nets.len() as u32;
+            let name = unique_net_name(format!("__bulk_{id}"), nid, &mut used_names);
+            nets.push(ExtractedNet {
+                id: nid,
+                name,
+                is_port: false,
+                is_excluded: false,
+                bbox: well.bbox,
+                label_pins: Vec::new(),
+            });
+            nid
+        } else {
+            u32::MAX
+        };
+    }
+
+    let mut polarities: FxHashMap<u32, bool> = FxHashMap::default();
+    let mut shorted = BTreeSet::new();
+    for (id, well) in wells
+        .regions
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !w.taps.is_empty())
+    {
+        let polarity = *polarities.entry(well.net).or_insert(well.nwell);
+        if polarity != well.nwell && shorted.insert(well.net) {
+            wells.issues.push(BulkCheckIssue {
+                kind: BulkCheckKind::WellShort,
+                region: id,
+                nwell: well.nwell,
+                at_dbu: center(shapes[well.taps[0] as usize].rect),
+                device: None,
+                nets: vec![nets[well.net as usize].name.clone()],
+            });
+        }
     }
 
     // Promote marker boundary cuts to ports in `ExclusionMode::Ports`.
@@ -538,6 +713,13 @@ pub fn extract_connectivity(
         vias: raw_vias,
         nets,
         gate_rects,
+        wells,
+        extended_masks,
+        cap_domains,
+        cap_guards,
+        contacted,
+        bipolar_contacts,
+        hvt_rects,
         nwell_rects,
         p_implant_rects,
         n_implant_rects,
@@ -545,6 +727,14 @@ pub fn extract_connectivity(
         poly_res_rects,
         exclusions_by_layer,
     }
+}
+
+fn unique_net_name(mut name: String, id: u32, used: &mut BTreeSet<String>) -> String {
+    while !used.insert(name.to_ascii_uppercase()) {
+        use std::fmt::Write;
+        let _ = write!(name, "__{id}");
+    }
+    name
 }
 
 /// Sanitize a GDS label string into a SPICE/SPEF-safe identifier.

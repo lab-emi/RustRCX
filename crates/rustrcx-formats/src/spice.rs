@@ -7,6 +7,8 @@ use std::io::{self, Write};
 /// Parasitic extraction netlist mode (superset of Magic & KPEX modes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExtractionMode {
+    /// Device and interconnect topology only.
+    Devices,
     /// Lumped grounded capacitances only (`C` to substrate/ground).
     C,
     /// Lumped capacitances including net-to-net couplings (`CC`).
@@ -25,6 +27,7 @@ impl ExtractionMode {
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "devices" => Some(Self::Devices),
             "c" => Some(Self::C),
             "cc" => Some(Self::CC),
             "r" => Some(Self::R),
@@ -34,10 +37,11 @@ impl ExtractionMode {
         }
     }
 
-    /// Canonical uppercase mode string (`"C"`, `"CC"`, `"R"`, `"RC"`, `"RCC"`).
+    /// Canonical uppercase mode string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Devices => "DEVICES",
             Self::C => "C",
             Self::CC => "CC",
             Self::R => "R",
@@ -105,12 +109,138 @@ pub enum SpiceDevice {
         w_um: f64,
         l_um: f64,
     },
+    /// Bipolar transistor with emitter geometry and optional substrate terminal.
+    Bipolar {
+        name: String,
+        collector: String,
+        base: String,
+        emitter: String,
+        substrate: Option<String>,
+        model: String,
+        emitter_area_um2: f64,
+        emitter_width_um: f64,
+        emitter_length_um: f64,
+        emitter_count: u32,
+    },
+    /// MOS capacitor or accumulation-mode varactor.
+    MosCap {
+        name: String,
+        gate: String,
+        plate: String,
+        gate_2: Option<String>,
+        bulk: Option<String>,
+        fingers: u32,
+        model: String,
+        w_um: f64,
+        l_um: f64,
+    },
+    /// Junction diode with physical junction area and perimeter.
+    Diode {
+        name: String,
+        anode: String,
+        cathode: String,
+        model: String,
+        area_um2: f64,
+        perimeter_um: f64,
+    },
     /// Blackboxed child subcircuit (`X<name> <pins...> <subckt>`).
     Subckt {
         name: String,
         pins: Vec<String>,
         cell: String,
     },
+}
+
+impl SpiceDevice {
+    /// Electrical nodes in netlist pin order.
+    pub fn nodes(&self) -> impl Iterator<Item = &str> {
+        let none: &[String] = &[];
+        let (fixed, extra) = match self {
+            Self::Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                ..
+            } => ([Some(drain), Some(gate), Some(source), Some(bulk)], none),
+            Self::Capacitor { pos, neg, .. } | Self::Resistor { pos, neg, .. } => {
+                ([Some(pos), Some(neg), None, None], none)
+            }
+            Self::Bipolar {
+                collector,
+                base,
+                emitter,
+                substrate,
+                ..
+            } => (
+                [
+                    Some(collector),
+                    Some(base),
+                    Some(emitter),
+                    substrate.as_ref(),
+                ],
+                none,
+            ),
+            Self::MosCap {
+                gate,
+                plate,
+                gate_2,
+                bulk,
+                ..
+            } => (
+                [Some(gate), Some(plate), gate_2.as_ref(), bulk.as_ref()],
+                none,
+            ),
+            Self::Diode { anode, cathode, .. } => ([Some(anode), Some(cathode), None, None], none),
+            Self::Subckt { pins, .. } => ([None; 4], pins.as_slice()),
+        };
+        fixed.into_iter().flatten().chain(extra).map(String::as_str)
+    }
+
+    /// Mutable electrical nodes in netlist pin order.
+    pub fn nodes_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let none: &mut [String] = &mut [];
+        let (fixed, extra) = match self {
+            Self::Mosfet {
+                drain,
+                gate,
+                source,
+                bulk,
+                ..
+            } => ([Some(drain), Some(gate), Some(source), Some(bulk)], none),
+            Self::Capacitor { pos, neg, .. } | Self::Resistor { pos, neg, .. } => {
+                ([Some(pos), Some(neg), None, None], none)
+            }
+            Self::Bipolar {
+                collector,
+                base,
+                emitter,
+                substrate,
+                ..
+            } => (
+                [
+                    Some(collector),
+                    Some(base),
+                    Some(emitter),
+                    substrate.as_mut(),
+                ],
+                none,
+            ),
+            Self::MosCap {
+                gate,
+                plate,
+                gate_2,
+                bulk,
+                ..
+            } => (
+                [Some(gate), Some(plate), gate_2.as_mut(), bulk.as_mut()],
+                none,
+            ),
+            Self::Diode { anode, cathode, .. } => ([Some(anode), Some(cathode), None, None], none),
+            Self::Subckt { pins, .. } => ([None, None, None, None], pins.as_mut_slice()),
+        };
+        fixed.into_iter().flatten().chain(extra)
+    }
 }
 
 /// Parasitic resistor element in ohm.
@@ -223,6 +353,81 @@ pub fn write_spice_subckt<W: Write>(subckt: &SpiceSubckt, mut writer: W) -> io::
                         )?;
                     } else {
                         writeln!(writer, "R{name} {pos} {neg} {:.6}", res_ohm)?;
+                    }
+                }
+                SpiceDevice::Bipolar {
+                    name,
+                    collector,
+                    base,
+                    emitter,
+                    substrate,
+                    model,
+                    emitter_area_um2,
+                    emitter_width_um,
+                    emitter_length_um,
+                    emitter_count,
+                } => {
+                    write!(writer, "Q{name} {collector} {base} {emitter}")?;
+                    if let Some(substrate) = substrate {
+                        write!(writer, " {substrate}")?;
+                    }
+                    if model.starts_with("npn13G2") {
+                        writeln!(
+                            writer,
+                            " {model} we={emitter_width_um:.6}u le={emitter_length_um:.6}u m={emitter_count}"
+                        )?;
+                    } else if model == "pnpMPA" {
+                        let perimeter = 2.0 * (emitter_width_um + emitter_length_um);
+                        writeln!(
+                            writer,
+                            " {model} a={emitter_area_um2:.6}p p={perimeter:.6}u"
+                        )?;
+                    } else {
+                        writeln!(writer, " {model} m={emitter_count}")?;
+                    }
+                }
+                SpiceDevice::MosCap {
+                    name,
+                    gate,
+                    plate,
+                    gate_2,
+                    bulk,
+                    model,
+                    w_um,
+                    l_um,
+                    fingers,
+                } => {
+                    write!(writer, "X{name} {gate} {plate}")?;
+                    if let Some(gate_2) = gate_2 {
+                        write!(writer, " {gate_2}")?;
+                    }
+                    if let Some(bulk) = bulk {
+                        write!(writer, " {bulk}")?;
+                    }
+                    write!(writer, " {model} w={w_um:.6}u l={l_um:.6}u")?;
+                    if gate_2.is_some() {
+                        write!(writer, " Nx={fingers}")?;
+                    }
+                    writeln!(writer)?;
+                }
+                SpiceDevice::Diode {
+                    name,
+                    anode,
+                    cathode,
+                    model,
+                    area_um2,
+                    perimeter_um,
+                } => {
+                    if model == "dantenna" || model == "dpantenna" {
+                        writeln!(
+                            writer,
+                            "D{name} {anode} {cathode} {model} a={area_um2:.6}p p={perimeter_um:.6}u"
+                        )?;
+                    } else {
+                        writeln!(
+                            writer,
+                            "D{name} {anode} {cathode} {model} area={area_um2:.6}p pj={perimeter_um:.6}u"
+                        )?;
                     }
                 }
                 SpiceDevice::Subckt { name, pins, cell } => {

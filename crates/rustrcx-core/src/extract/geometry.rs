@@ -36,7 +36,15 @@ impl<'a> Shapes<'a> {
             for i in 0..input.geometry.len() {
                 // Every constituent rectangle is inside the transformed bounds;
                 // reject coordinate overflow before exposing infallible lookup.
-                input.geometry.bounds(i)?;
+                if let Some(b) = input.geometry.bounds(i)?
+                    && ![b.lx, b.ly, b.ux, b.uy]
+                        .into_iter()
+                        .all(super::valid_coordinate)
+                {
+                    return Err(super::invalid(
+                        "virtual shape coordinate outside extraction bounds",
+                    ));
+                }
                 count = count
                     .checked_add(input.geometry.shape_count(i).unwrap())
                     .filter(|&n| n <= limits.max_virtual_shapes)

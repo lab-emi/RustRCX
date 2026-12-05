@@ -6,15 +6,19 @@
 //! - Multi-layer shielded arbitrary-polygon 2.5D capacitance extraction
 //! - 2D Finite-Volume Method (FVM) arbitrary-polygon sheet-resistance solver
 
+mod bulk;
 pub mod connectivity;
 pub mod devices;
 pub mod error;
 pub mod fvm_res;
 pub mod gds_reader;
+pub mod hierarchy;
 pub mod pex25d;
 pub mod pipeline;
 pub mod poly;
+mod spatial;
 
+pub use bulk::{BulkCheckIssue, BulkCheckKind};
 pub use connectivity::{
     ConductorShape, ConnectedLayout, ExclusionLayerRule, ExclusionMode, ExtractedNet,
     PortLabelMode, ViaConnection, extract_connectivity,
@@ -28,6 +32,10 @@ pub use fvm_res::{
 pub use gds_reader::{
     CutInstance, CutRule, FlattenedLayout, GdsCell, GdsLabel, GdsLibrary, GdsRef, Transform,
     encode_gds_bytes, parse_gds_bytes, read_gds_file,
+};
+pub use hierarchy::{
+    CellTemplate, HierarchicalConfig, HierarchicalExtractionResult, HierarchyStats, ResourceLimits,
+    extract_gds_file_hierarchical, extract_gds_hierarchical,
 };
 pub use pex25d::{Cap25dResult, extract_cap_25d};
 pub use pipeline::{

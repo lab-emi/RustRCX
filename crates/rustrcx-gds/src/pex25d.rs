@@ -2,8 +2,9 @@
 //! multi-layer vertical shielding, exposed-edge fringe & sideoverlap, nearest-neighbor
 //! lateral sidewall visibility, lateral fringe screening, diagonal coupling, and via cap.
 
-use crate::connectivity::{ConnectedLayout, RectGrid};
+use crate::connectivity::ConnectedLayout;
 use crate::poly::{BoundaryEdge, EdgeDir, exposed_boundary_edges};
+use crate::spatial::RectIndex;
 use rayon::prelude::*;
 use rustrcx_core::geom::Rect;
 use rustrcx_core::local::{CouplingHotspot, CouplingKind, subtract_rects};
@@ -88,8 +89,8 @@ impl LayerAccum {
 
 /// Auxiliary spatial context for intrinsic MOSFET channel exclusion and NWell substrate coupling.
 struct WellGateContext {
-    gate_grid: RectGrid,
-    nwell_grid: RectGrid,
+    gate_grid: RectIndex,
+    nwell_grid: RectIndex,
     nwell_net: Option<(u32, u32)>, // (net_id, anchor_shape_id)
 }
 
@@ -118,15 +119,14 @@ pub fn extract_cap_25d(
     let pair_table = stack.pair_table();
 
     // Build per-layer spatial grids in parallel.
-    let grid_cell = (dbu * 4.0).round().max(100.0) as i64;
-    let grids: Vec<RectGrid> = (0..n_layers)
+    let grids: Vec<RectIndex> = (0..n_layers)
         .into_par_iter()
         .map(|li| {
-            let items: Vec<(u32, Rect)> = layout.shapes_by_layer[li]
-                .iter()
-                .map(|&id| (id, layout.shapes[id as usize].rect))
-                .collect();
-            RectGrid::build(&items, grid_cell)
+            RectIndex::new(
+                layout.shapes_by_layer[li]
+                    .iter()
+                    .map(|&id| (id, layout.shapes[id as usize].rect)),
+            )
         })
         .collect();
 
@@ -178,8 +178,8 @@ pub fn extract_cap_25d(
         None
     };
     let wg_ctx = WellGateContext {
-        gate_grid: RectGrid::build(&gate_items, grid_cell),
-        nwell_grid: RectGrid::build(&nwell_items, grid_cell),
+        gate_grid: RectIndex::new(gate_items),
+        nwell_grid: RectIndex::new(nwell_items),
         nwell_net,
     };
 
@@ -302,7 +302,7 @@ fn extract_single_layer(
     li: usize,
     layout: &ConnectedLayout,
     stack: &ProcessStack,
-    grids: &[RectGrid],
+    grids: &[RectIndex],
     edges: &[BoundaryEdge],
     pair_table: &BTreeMap<(usize, usize), LayerPairCap>,
     wg_ctx: &WellGateContext,
@@ -390,7 +390,7 @@ fn extract_layer_area_chunk(
     shape_ids: &[u32],
     layout: &ConnectedLayout,
     stack: &ProcessStack,
-    grids: &[RectGrid],
+    grids: &[RectIndex],
     pair_table: &BTreeMap<(usize, usize), LayerPairCap>,
     wg_ctx: &WellGateContext,
     inv_dbu2: f64,
@@ -542,7 +542,7 @@ fn extract_layer_edge_chunk(
     edges: &[BoundaryEdge],
     layout: &ConnectedLayout,
     stack: &ProcessStack,
-    grids: &[RectGrid],
+    grids: &[RectIndex],
     pair_table: &BTreeMap<(usize, usize), LayerPairCap>,
     wg_ctx: &WellGateContext,
     inv_dbu: f64,

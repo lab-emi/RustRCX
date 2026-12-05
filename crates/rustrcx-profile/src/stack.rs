@@ -208,9 +208,84 @@ pub struct LayerPairCap {
     pub diag_k_af: f64,
 }
 
+/// Junction marker and process model names in (N+/p-well, P+/n-well) order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JunctionRules {
+    pub markers: Vec<GdsLayerPair>,
+    pub models: [String; 2],
+    #[serde(default)]
+    pub hv_models: Option<[String; 2]>,
+}
+
+/// MOS capacitor identification by a polygon marker, a recognition label,
+/// or accumulation active drawn on the separate tap layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MosCapRule {
+    pub marker: Option<GdsLayerPair>,
+    pub label: Option<String>,
+    pub tap_active: bool,
+    pub in_nwell: Option<bool>,
+    pub models: [String; 2],
+    #[serde(default)]
+    pub hv_models: Option<[String; 2]>,
+    pub substrate_terminal: bool,
+    /// A varactor plate is taken from adjacent active. MOS capacitors use the
+    /// well tie when their geometry has no separate contacted plate.
+    pub separate_plate: bool,
+    #[serde(default)]
+    pub varactor: bool,
+}
+
+/// BJT recognition marker, emitter seed layers (when separate from active),
+/// and implant polarity. Terminals are traced through physically contacted
+/// active, tap or emitter regions within the marked device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BipolarRule {
+    pub marker: GdsLayerPair,
+    pub emitter: Option<GdsLayerPair>,
+    #[serde(default)]
+    pub emitter_active: Option<GdsLayerPair>,
+    pub base: Option<GdsLayerPair>,
+    pub pnp: bool,
+    #[serde(default)]
+    pub ring_collector: bool,
+    pub model: String,
+    pub substrate_terminal: bool,
+}
+
+/// Additional FEOL masks used for drawn devices and bulk topology.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedDeviceRules {
+    pub pwell: Vec<GdsLayerPair>,
+    pub deep_nwell: Vec<GdsLayerPair>,
+    pub junction: Option<JunctionRules>,
+    pub mos_caps: Vec<MosCapRule>,
+    pub bipolar: Vec<BipolarRule>,
+    /// IHP has unmarked N-active inside n-well when no p implant is present.
+    pub unmarked_n_active: bool,
+}
+
+impl ExtendedDeviceRules {
+    pub fn masks(&self) -> impl Iterator<Item = GdsLayerPair> + '_ {
+        self.pwell
+            .iter()
+            .chain(&self.deep_nwell)
+            .copied()
+            .chain(self.junction.iter().flat_map(|d| d.markers.iter().copied()))
+            .chain(self.mos_caps.iter().filter_map(|c| c.marker))
+            .chain(self.bipolar.iter().flat_map(|b| {
+                [Some(b.marker), b.emitter, b.emitter_active, b.base]
+                    .into_iter()
+                    .flatten()
+            }))
+    }
+}
+
 /// GDS marker layers used for device recognition (MOSFETs, MIM caps, resistors, exclusion).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRecognitionRules {
+    #[serde(default)]
+    pub extended: ExtendedDeviceRules,
     /// N-well drawing layer(s) (distinguishes PMOS from NMOS).
     pub nwell: Vec<GdsLayerPair>,
     /// P+ implant mask (optional disambiguator for PMOS / p-tap).

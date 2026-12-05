@@ -25,8 +25,10 @@
 //! exact code and message.
 use super::strip::{self, AREA, Counts, Ctx, Flow, GROUND, Op, Scratch, Sink, Stop, UnitRef};
 use super::{CANDIDATE_SCRATCH_BYTES, ExtractLimits, ExtractStats, budget, guard_memory, invalid};
+use crate::ir::BuildFx;
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -72,196 +74,31 @@ impl Default for Bounds {
     }
 }
 
-/// Entries per arena chunk of a coupling table (28 bytes each).
-const CHUNK_ENTRIES: usize = 1 << 15;
-const NIL: u32 = u32::MAX;
-/// `due` of a free slot.
-const FREE: u32 = u32::MAX;
-/// `due` of a key without a completion unit: finalized at the end.
-const NEVER: u32 = u32::MAX - 1;
 /// Completion granules hold the keys due within `1 << GRANULE_SHIFT` units.
 const GRANULE_SHIFT: u32 = 6;
-/// Accumulator shards at every thread count. Each shard sums the couplings
-/// it grounds per node, and the per-node totals are added in shard order,
-/// so the shard count is fixed: it may not follow the lanes.
+/// Accumulator ownership and grounding order are fixed across worker counts.
 pub(super) const SHARDS: usize = 4;
 const SHARD_SHIFT: u32 = SHARDS.trailing_zeros();
+const NEVER: u32 = u32::MAX;
 
-/// One coupling accumulator: key and value bits in 32-bit halves, the
-/// bucket chain link (the free-list link of a free slot), the unit after
-/// which no strip records toward the key, and the next key of its
-/// completion granule (28 bytes, 4-byte aligned).
-#[derive(Clone, Copy)]
-struct Cell {
-    key: [u32; 2],
-    value: [u32; 2],
-    next: u32,
-    due: u32,
-    next_due: u32,
-}
-/// One partially occupied arena chunk per shard, beyond the live-key charge.
-pub(super) const ARENA_SLACK_BYTES: u64 = (SHARDS * CHUNK_ENTRIES * size_of::<Cell>()) as u64;
-impl Cell {
+// A wire's globally numbered nodes occupy one contiguous net range. Packing
+// their two IDs keeps both net identities and the distributed endpoints in
+// one u64, without storing a separate net-pair header for every capacitor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+struct Pair(u64);
+
+impl Hash for Pair {
     #[inline]
-    fn key(&self) -> u64 {
-        u64::from(self.key[1]) << 32 | u64::from(self.key[0])
-    }
-    #[inline]
-    fn value(&self) -> f64 {
-        f64::from_bits(u64::from(self.value[1]) << 32 | u64::from(self.value[0]))
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Mix both endpoints into the low bucket bits. A widely coupled
+        // node can be the second endpoint of thousands of distinct keys.
+        let m = u128::from(self.0) * 0x9E37_79B9_7F4A_7C15;
+        state.write_u64((m as u64) ^ ((m >> 64) as u64));
     }
 }
 
-/// The open coupling accumulators of one shard: a chained hash table whose
-/// entries live in fixed-size arena chunks. A finalized key's slot goes to
-/// a free list and is reused, so the arena holds at most the largest
-/// number of keys open at once. Growth rebuilds only the 4-byte head array;
-/// entries never move.
-pub(super) struct Couplings {
-    heads: Vec<u32>,
-    bits: u32,
-    chunks: Vec<Vec<Cell>>,
-    /// Slots ever used.
-    len: usize,
-    /// Live keys, and the most at once.
-    open: usize,
-    peak: usize,
-    /// First free slot (`NIL`: none), linked through `next`.
-    free: u32,
-}
-impl Couplings {
-    const MIN_BITS: u32 = 10;
-    fn new() -> Self {
-        Self {
-            heads: vec![NIL; 1 << Self::MIN_BITS],
-            bits: Self::MIN_BITS,
-            chunks: Vec::new(),
-            len: 0,
-            open: 0,
-            peak: 0,
-            free: NIL,
-        }
-    }
-    #[inline]
-    fn hash(key: u64) -> u64 {
-        let m = u128::from(key) * 0x9E37_79B9_7F4A_7C15;
-        (m as u64) ^ ((m >> 64) as u64)
-    }
-    #[inline]
-    fn bucket(key: u64, bits: u32) -> usize {
-        (Self::hash(key) >> (64 - bits)) as usize
-    }
-    #[inline]
-    fn slot(&self, i: u32) -> &Cell {
-        &self.chunks[i as usize / CHUNK_ENTRIES][i as usize % CHUNK_ENTRIES]
-    }
-    #[inline]
-    fn slot_mut(&mut self, i: u32) -> &mut Cell {
-        &mut self.chunks[i as usize / CHUNK_ENTRIES][i as usize % CHUNK_ENTRIES]
-    }
-    /// Index of `key`'s accumulator (created at 0.0 with completion unit
-    /// `due()`) and whether it is new.
-    #[inline]
-    fn find_or_insert(&mut self, key: u64, due: impl FnOnce() -> u32) -> (u32, bool) {
-        let mut i = self.heads[Self::bucket(key, self.bits)];
-        while i != NIL {
-            let slot = self.slot(i);
-            if slot.key() == key {
-                return (i, false);
-            }
-            i = slot.next;
-        }
-        if self.open >= 2 << self.bits {
-            self.grow();
-        }
-        let b = Self::bucket(key, self.bits);
-        let zero = 0.0f64.to_bits();
-        let cell = Cell {
-            key: [key as u32, (key >> 32) as u32],
-            value: [zero as u32, (zero >> 32) as u32],
-            next: self.heads[b],
-            due: due(),
-            next_due: NIL,
-        };
-        let index = if self.free != NIL {
-            let index = self.free;
-            self.free = self.slot(index).next;
-            *self.slot_mut(index) = cell;
-            index
-        } else {
-            let index = u32::try_from(self.len)
-                .ok()
-                .filter(|&i| i < NEVER)
-                .expect("coupling count is bounded by max_couplings");
-            if self.len.is_multiple_of(CHUNK_ENTRIES) {
-                self.chunks.push(Vec::with_capacity(CHUNK_ENTRIES));
-            }
-            self.chunks.last_mut().expect("chunk").push(cell);
-            self.len += 1;
-            index
-        };
-        self.heads[b] = index;
-        self.open += 1;
-        self.peak = self.peak.max(self.open);
-        (index, true)
-    }
-    #[inline]
-    fn get(&self, i: u32) -> f64 {
-        self.slot(i).value()
-    }
-    #[inline]
-    fn set(&mut self, i: u32, v: f64) {
-        let bits = v.to_bits();
-        self.slot_mut(i).value = [bits as u32, (bits >> 32) as u32];
-    }
-    /// Unlinks the live entry `i` and frees its slot.
-    fn remove(&mut self, i: u32) {
-        let b = Self::bucket(self.slot(i).key(), self.bits);
-        let next = self.slot(i).next;
-        if self.heads[b] == i {
-            self.heads[b] = next;
-        } else {
-            let mut at = self.heads[b];
-            while self.slot(at).next != i {
-                at = self.slot(at).next;
-            }
-            self.slot_mut(at).next = next;
-        }
-        let free = self.free;
-        let slot = self.slot_mut(i);
-        slot.due = FREE;
-        slot.next = free;
-        self.free = i;
-        self.open -= 1;
-    }
-    /// Doubles the head array and relinks every live entry in place.
-    fn grow(&mut self) {
-        self.bits += 1;
-        self.heads.clear();
-        self.heads.shrink_to_fit();
-        self.heads.resize(1 << self.bits, NIL);
-        let bits = self.bits;
-        let mut index = 0u32;
-        for chunk in &mut self.chunks {
-            for slot in chunk.iter_mut() {
-                if slot.due != FREE {
-                    let b = Self::bucket(slot.key(), bits);
-                    slot.next = self.heads[b];
-                    self.heads[b] = index;
-                }
-                index += 1;
-            }
-        }
-    }
-    /// Every live `(due, key, value)`.
-    fn live(&self) -> impl Iterator<Item = (u32, u64, f64)> + '_ {
-        self.chunks
-            .iter()
-            .flatten()
-            .filter(|s| s.due != FREE)
-            .map(|s| (s.due, s.key(), s.value()))
-    }
-}
+type Couplings = HashMap<Pair, f64, BuildFx>;
 
 /// Selector bits of a coupling key, independent of the map hash.
 #[inline]
@@ -308,8 +145,9 @@ pub(super) struct Shard {
     area: f64,
     /// Coupling keys created (finalized ones included).
     keys: usize,
-    /// Per completion granule: its first key, linked through `next_due`.
-    due_heads: Vec<u32>,
+    /// Packed keys belonging to each completion granule.
+    due_keys: Vec<Vec<u64>>,
+    peak: usize,
     /// Granules before this one are finalized.
     next_granule: usize,
     /// Couplings this shard grounded, per global node, in completion order.
@@ -320,7 +158,13 @@ pub(super) struct Shard {
     batch: Vec<(u32, u64, f64)>,
 }
 impl Shard {
-    fn new(index: usize, shift: u32, nodes: usize, units: usize) -> Result<Self> {
+    fn new(
+        index: usize,
+        shift: u32,
+        nodes: usize,
+        scheduled_units: Option<usize>,
+        min: f64,
+    ) -> Result<Self> {
         let count = (nodes + (1 << shift) - 1 - index) >> shift;
         let alloc = |n: usize, what| -> Result<Vec<f64>> {
             let mut v = Vec::new();
@@ -330,38 +174,47 @@ impl Shard {
         };
         Ok(Self {
             ground: alloc(count, "extraction ground accumulator allocation")?,
-            couplings: Couplings::new(),
+            couplings: Couplings::default(),
             area: 0.0,
             keys: 0,
-            due_heads: vec![NIL; (units >> GRANULE_SHIFT) + 1],
+            due_keys: scheduled_units.map_or_else(Vec::new, |units| {
+                vec![Vec::new(); (units >> GRANULE_SHIFT) + 1]
+            }),
+            peak: 0,
             next_granule: 0,
-            grounded: alloc(nodes, "extraction grounded coupling allocation")?,
+            grounded: alloc(
+                if min > 0.0 { nodes } else { 0 },
+                "extraction grounded coupling allocation",
+            )?,
             grounded_count: 0,
             kept: Vec::new(),
             batch: Vec::new(),
         })
     }
-    /// Index of `key`'s accumulator, scheduled by its completion unit when
-    /// new; whether it is new.
     #[inline]
-    fn find_or_insert(&mut self, key: u64, last: &[u32]) -> (u32, bool) {
-        let (i, new) = self.couplings.find_or_insert(key, || due(last, key));
-        if new {
-            self.keys += 1;
-            let due = self.couplings.slot(i).due;
-            if let Some(head) = self.due_heads.get_mut((due >> GRANULE_SHIFT) as usize) {
-                self.couplings.slot_mut(i).next_due = *head;
-                *head = i;
+    fn value_mut(&mut self, key: u64, last: &[u32]) -> (&mut f64, bool) {
+        let len = self.couplings.len();
+        match self.couplings.entry(Pair(key)) {
+            Entry::Occupied(entry) => (entry.into_mut(), false),
+            Entry::Vacant(entry) => {
+                self.keys += 1;
+                self.peak = self.peak.max(len + 1);
+                if !self.due_keys.is_empty()
+                    && let Some(group) = self
+                        .due_keys
+                        .get_mut((due(last, key) >> GRANULE_SHIFT) as usize)
+                {
+                    group.push(key);
+                }
+                (entry.insert(0.0), true)
             }
         }
-        (i, new)
     }
-    /// `coupling[key] += pf` (created at 0.0); whether the key is new.
+
     #[inline]
     fn couple(&mut self, key: u64, pf: f64, last: &[u32]) -> bool {
-        let (i, new) = self.find_or_insert(key, last);
-        let v = self.couplings.get(i) + pf;
-        self.couplings.set(i, v);
+        let (value, new) = self.value_mut(key, last);
+        *value += pf;
         new
     }
     /// Applies one shard's records (each accumulator's in their run order;
@@ -373,14 +226,12 @@ impl Shard {
         while at < ops.len() {
             let key = ops[at].key;
             if key < GROUND {
-                let (i, new) = self.find_or_insert(key, last);
+                let (value, new) = self.value_mut(key, last);
                 fresh += usize::from(new);
-                let mut v = self.couplings.get(i);
                 while at < ops.len() && ops[at].key == key {
-                    v += ops[at].pf;
+                    *value += ops[at].pf;
                     at += 1;
                 }
-                self.couplings.set(i, v);
                 continue;
             }
             let value = if key == AREA {
@@ -398,35 +249,36 @@ impl Shard {
     /// Finalizes every key due before unit `end` (every unit before it is
     /// committed, so no record toward such a key remains): they leave the
     /// table in `(due, key)` order and are grounded or kept (`settle`).
-    fn finalize(&mut self, end: u32, min: f64) {
-        let full = ((end >> GRANULE_SHIFT) as usize).min(self.due_heads.len());
-        while self.next_granule < full {
-            let mut i = std::mem::replace(&mut self.due_heads[self.next_granule], NIL);
-            while i != NIL {
-                let slot = *self.couplings.slot(i);
-                self.batch.push((slot.due, slot.key(), slot.value()));
-                self.couplings.remove(i);
-                i = slot.next_due;
-            }
-            self.next_granule += 1;
+    fn finalize(&mut self, end: u32, min: f64, last: &[u32]) {
+        if self.due_keys.is_empty() {
+            return;
         }
-        // The granule of `end` itself: its keys due before `end`.
-        if let Some(head) = self.due_heads.get(full).copied()
+        let full = ((end >> GRANULE_SHIFT) as usize).min(self.due_keys.len());
+        let couplings = &mut self.couplings;
+        let batch = &mut self.batch;
+        let mut complete = |key, at| {
+            if let Some(value) = couplings.remove(&Pair(key)) {
+                batch.push((at, key, value));
+            }
+        };
+        for group in &mut self.due_keys[self.next_granule..full] {
+            for key in std::mem::take(group) {
+                complete(key, due(last, key));
+            }
+        }
+        self.next_granule = full;
+        if let Some(group) = self.due_keys.get_mut(full)
             && end & ((1 << GRANULE_SHIFT) - 1) != 0
         {
-            let (mut i, mut keep) = (head, NIL);
-            while i != NIL {
-                let slot = *self.couplings.slot(i);
-                if slot.due < end {
-                    self.batch.push((slot.due, slot.key(), slot.value()));
-                    self.couplings.remove(i);
+            group.retain(|&key| {
+                let at = due(last, key);
+                if at >= end {
+                    true
                 } else {
-                    self.couplings.slot_mut(i).next_due = keep;
-                    keep = i;
+                    complete(key, at);
+                    false
                 }
-                i = slot.next_due;
-            }
-            self.due_heads[full] = keep;
+            });
         }
         self.settle(min);
     }
@@ -452,11 +304,13 @@ impl Shard {
     }
     /// Finalizes every key still open (keys without a completion unit, and
     /// any the sweep did not reach), in `(due, key)` order.
-    fn finalize_all(&mut self, min: f64) {
-        let mut batch = std::mem::take(&mut self.batch);
-        batch.extend(self.couplings.live());
-        self.batch = batch;
-        self.couplings = Couplings::new();
+    fn finalize_all(&mut self, min: f64, last: &[u32]) {
+        let values = std::mem::take(&mut self.couplings);
+        self.batch.extend(
+            values
+                .into_iter()
+                .map(|(Pair(key), value)| (due(last, key), key, value)),
+        );
         self.settle(min);
     }
 }
@@ -484,7 +338,15 @@ impl Accumulators {
     ) -> Result<Self> {
         let mut out = Self {
             shards: (0..SHARDS)
-                .map(|s| Shard::new(s, SHARD_SHIFT, nodes, units))
+                .map(|s| {
+                    Shard::new(
+                        s,
+                        SHARD_SHIFT,
+                        nodes,
+                        (!last.is_empty()).then_some(units),
+                        min,
+                    )
+                })
                 .collect::<Result<_>>()?,
             shift: SHARD_SHIFT,
             last,
@@ -508,11 +370,11 @@ impl Accumulators {
     /// Live keys over all shards (keys not yet finalized).
     #[cfg(test)]
     pub(super) fn open(&self) -> usize {
-        self.shards.iter().map(|s| s.couplings.open).sum()
+        self.shards.iter().map(|s| s.couplings.len()).sum()
     }
     /// The sum over the shards of the most keys each held open at once.
     pub(super) fn open_peak(&self) -> usize {
-        self.shards.iter().map(|s| s.couplings.peak).sum()
+        self.shards.iter().map(|s| s.peak).sum()
     }
 }
 
@@ -530,27 +392,43 @@ impl Accumulators {
     ) -> Result<(Vec<(u64, f64)>, usize)> {
         use rayon::prelude::*;
         let min = self.min;
-        self.shards
-            .par_iter_mut()
-            .for_each(|shard| shard.finalize_all(min));
+        if min > 0.0 {
+            self.shards
+                .par_iter_mut()
+                .for_each(|shard| shard.finalize_all(min, &self.last));
+        }
         let shards = &self.shards;
         let shift = self.shift;
         nets.par_iter_mut().for_each(|(base, ground)| {
             for (k, g) in ground.iter_mut().enumerate() {
                 let node = *base as usize + k;
                 let mut v = shards[node & ((1 << shift) - 1)].ground[node >> shift];
-                for shard in shards {
-                    v += shard.grounded[node];
+                if min > 0.0 {
+                    for shard in shards {
+                        v += shard.grounded[node];
+                    }
                 }
                 *g = v;
             }
         });
         let count = shards.iter().map(|s| s.grounded_count).sum();
         let mut kept = Vec::new();
-        kept.try_reserve_exact(shards.iter().map(|s| s.kept.len()).sum())
-            .map_err(|_| budget("extraction coupling list allocation"))?;
-        for shard in &mut self.shards {
-            kept.append(&mut shard.kept);
+        kept.try_reserve_exact(
+            shards
+                .iter()
+                .map(|s| s.kept.len() + s.couplings.len())
+                .sum(),
+        )
+        .map_err(|_| budget("extraction coupling list allocation"))?;
+        for shard in self.shards {
+            kept.extend(shard.kept);
+            kept.extend(
+                shard
+                    .couplings
+                    .into_iter()
+                    .filter(|&(_, pf)| pf > 0.0)
+                    .map(|(key, pf)| (key.0, pf)),
+            );
         }
         kept.par_sort_unstable_by_key(|c| c.0);
         Ok((kept, count))
@@ -597,7 +475,7 @@ impl<'n> Commit<'n> {
     /// Finalizes, in every shard, the keys due before unit `end`.
     fn finalize(&mut self, end: u32) {
         for shard in &mut self.shards {
-            shard.finalize(end, self.min);
+            shard.finalize(end, self.min, self.last);
         }
     }
     #[inline]
@@ -628,7 +506,10 @@ impl Sink for Commit<'_> {
 
 /// A chunk's bounded transcript: never grows past its capacity bound.
 struct Transcript<'t> {
-    ops: &'t mut Vec<Op>,
+    buckets: &'t mut [Vec<Op>],
+    distinct: &'t mut [usize],
+    shift: u32,
+    count: usize,
     cap: usize,
 }
 impl Sink for Transcript<'_> {
@@ -637,17 +518,19 @@ impl Sink for Transcript<'_> {
         if op.is_null_ground() {
             return Ok(());
         }
-        if self.ops.len() >= self.cap {
+        if self.count >= self.cap {
             return Err(Stop::Defer);
         }
-        self.ops.push(op);
+        let shard = shard_of(op.key, self.shift);
+        self.buckets[shard].push(op);
+        self.distinct[shard] += usize::from(op.key < GROUND);
+        self.count += 1;
         Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
 struct Meta {
-    ops_end: usize,
     work: usize,
     counts: Counts,
 }
@@ -658,71 +541,51 @@ struct Chunk {
     /// Index of the unit after this chunk's last one.
     end: u32,
     units: Vec<UnitRef>,
-    /// Ordered accumulations in run order. Emptied once a complete chunk
-    /// is split into `buckets`.
-    ops: Vec<Op>,
     /// A complete chunk's records per shard, in emission order.
     buckets: Vec<Vec<Op>>,
     /// Coupling records per bucket (an upper bound of new keys).
     distinct: Vec<usize>,
-    /// Per computed unit: its record, or `None` when it was deferred to the
-    /// serial path. A unit that failed ends the list (the serial path
-    /// reproduces its error at commit).
-    metas: Vec<Option<Meta>>,
+    /// One metadata record per completed unit.
+    metas: Vec<Meta>,
     complete: bool,
     /// Shards that have not applied this cleared chunk yet.
     unapplied: AtomicUsize,
 }
 impl Chunk {
     fn bytes(&self) -> usize {
-        self.ops.capacity() * size_of::<Op>()
-            + self
-                .buckets
-                .iter()
-                .map(|b| b.capacity() * size_of::<Op>())
-                .sum::<usize>()
-            + self.metas.capacity() * size_of::<Option<Meta>>()
+        self.buckets
+            .iter()
+            .map(|b| b.capacity() * size_of::<Op>())
+            .sum::<usize>()
+            + self.metas.capacity() * size_of::<Meta>()
             + self.units.capacity() * size_of::<UnitRef>()
     }
     /// Computes units in order. A unit beyond a parallel bound is deferred;
     /// an error ends the chunk. A complete chunk is split by shard.
     fn compute(&mut self, ctx: &Ctx<'_, '_>, bounds: Bounds, shift: u32, sc: &mut Scratch) {
-        self.ops.clear();
+        let shards = 1usize << shift;
+        self.buckets.resize_with(shards, Vec::new);
+        self.buckets.iter_mut().for_each(Vec::clear);
+        self.distinct.resize(shards, 0);
+        self.distinct.fill(0);
         self.metas.clear();
         self.complete = false;
         let cap = ctx.limits.max_candidates.min(bounds.candidates);
+        let mut sink = Transcript {
+            buckets: &mut self.buckets,
+            distinct: &mut self.distinct,
+            shift,
+            count: 0,
+            cap: bounds.chunk_ops,
+        };
         for &u in &self.units {
-            let start = self.ops.len();
             let (mut work, mut counts) = (0usize, Counts::default());
-            let mut sink = Transcript {
-                ops: &mut self.ops,
-                cap: bounds.chunk_ops,
-            };
-            match strip::unit(ctx, u, cap, sc, &mut sink, &mut work, &mut counts) {
-                Ok(()) => self.metas.push(Some(Meta {
-                    ops_end: self.ops.len(),
-                    work,
-                    counts,
-                })),
-                Err(Stop::Defer) => {
-                    self.ops.truncate(start);
-                    self.metas.push(None);
-                }
-                Err(Stop::Error(_)) => {
-                    self.ops.truncate(start);
-                    return;
-                }
+            if strip::unit(ctx, u, cap, sc, &mut sink, &mut work, &mut counts).is_err() {
+                return;
             }
+            self.metas.push(Meta { work, counts });
         }
-        self.complete = self.metas.iter().all(Option::is_some);
-        if self.complete {
-            let shards = 1usize << shift;
-            self.buckets.resize_with(shards, Vec::new);
-            self.distinct.clear();
-            self.distinct.resize(shards, 0);
-            split(&self.ops, shift, &mut self.buckets, &mut self.distinct);
-            self.ops.clear();
-        }
+        self.complete = true;
     }
 }
 
@@ -731,6 +594,7 @@ impl Chunk {
 /// value per accumulator (`strip::Sums`), so records of one key rarely
 /// repeat within a chunk and are not grouped. `distinct[s]` receives the
 /// shard's coupling records, an upper bound of the keys they create.
+#[cfg(test)]
 fn split(ops: &[Op], shift: u32, buckets: &mut [Vec<Op>], distinct: &mut [usize]) {
     // Each bucket is sized once, to its exact record count.
     let mut lens = [0usize; SHARDS];
@@ -748,14 +612,12 @@ fn split(ops: &[Op], shift: u32, buckets: &mut [Vec<Op>], distinct: &mut [usize]
     }
 }
 
-/// Upper bound of one chunk's transcript (with vector growth, plus the
-/// split copy) and metadata.
+/// Upper bound of one chunk's shard buffers and metadata.
 fn chunk_bytes(bounds: Bounds, units: usize) -> u64 {
     (bounds.chunk_ops as u64)
-        .saturating_mul(4 * size_of::<Op>() as u64)
+        .saturating_mul(2 * size_of::<Op>() as u64)
         .saturating_add(
-            (units as u64)
-                .saturating_mul((size_of::<Option<Meta>>() + size_of::<UnitRef>()) as u64),
+            (units as u64).saturating_mul((size_of::<Meta>() + size_of::<UnitRef>()) as u64),
         )
 }
 /// Bytes one lane may hold: its candidate scratch at the parallel cap, its
@@ -940,7 +802,7 @@ impl<'n> Shared<'_, 'n> {
         let fresh = slot
             .acc
             .apply_grouped(&chunk.buckets[s], self.shift, self.last);
-        slot.acc.finalize(chunk.end, self.min);
+        slot.acc.finalize(chunk.end, self.min, self.last);
         self.savings
             .fetch_add(chunk.distinct[s] - fresh, Ordering::AcqRel);
         slot.turn += 1;
@@ -1042,7 +904,6 @@ impl<'n> Shared<'_, 'n> {
             let work = chunk
                 .metas
                 .iter()
-                .flatten()
                 .try_fold(leader.stats.work, |w, m| w.checked_add(m.work))
                 .filter(|&w| w <= limits.max_work);
             let distinct: usize = chunk.distinct.iter().sum();
@@ -1067,7 +928,7 @@ impl<'n> Shared<'_, 'n> {
             if let (true, Some(work)) = (clear, work) {
                 drop(guards);
                 leader.stats.work = work;
-                for meta in chunk.metas.iter().flatten() {
+                for meta in &chunk.metas {
                     meta.counts.add_to(leader.stats);
                 }
                 leader.report.ops += chunk.buckets.iter().map(Vec::len).sum::<usize>();
@@ -1125,46 +986,15 @@ impl<'n> Shared<'_, 'n> {
             commit.keys,
             commit.shards.iter().map(|s| s.keys).sum::<usize>()
         );
-        let instances = self.instances;
-        if recompute {
-            for &u in &chunk.units {
-                report.serial_units += 1;
-                serial_unit(ctx, u, scratch(serial, instances)?, &mut commit)?;
+        for &u in &chunk.units {
+            if !recompute {
+                if report.units.is_multiple_of(4096) {
+                    guard_memory(limits)?;
+                }
+                report.units += 1;
             }
-            return Ok(commit.keys);
-        }
-        let mut from = 0;
-        for (j, &u) in chunk.units.iter().enumerate() {
-            if report.units.is_multiple_of(4096) {
-                guard_memory(limits)?;
-            }
-            report.units += 1;
-            let Some(meta) = chunk.metas.get(j).copied().flatten() else {
-                // Not finished by its lane: the serial path reproduces an
-                // error exactly, or completes a deferred unit.
-                report.serial_units += 1;
-                serial_unit(ctx, u, scratch(serial, instances)?, &mut commit)?;
-                continue;
-            };
-            let total = commit
-                .stats
-                .work
-                .checked_add(meta.work)
-                .filter(|&n| n <= limits.max_work);
-            let Some(total) = total else {
-                // Cumulative work overflows inside this unit: replay it
-                // serially from the committed work to fail at the exact
-                // serial charge.
-                serial_unit(ctx, u, scratch(serial, instances)?, &mut commit)?;
-                return Err(invalid("strip work overflow did not reproduce serially"));
-            };
-            commit.stats.work = total;
-            for &op in &chunk.ops[from..meta.ops_end] {
-                commit.apply(op)?;
-            }
-            report.ops += meta.ops_end - from;
-            from = meta.ops_end;
-            meta.counts.add_to(commit.stats);
+            report.serial_units += 1;
+            serial_unit(ctx, u, scratch(serial, self.instances)?, &mut commit)?;
         }
         Ok(commit.keys)
     }
@@ -1178,7 +1008,7 @@ impl<'n> Shared<'_, 'n> {
     ) -> Result<()> {
         let next = leader.turn + 1;
         for (s, mut g) in guards.into_iter().enumerate() {
-            g.acc.finalize(chunk.end, self.min);
+            g.acc.finalize(chunk.end, self.min, self.last);
             g.turn = next;
             self.turns[s].store(next, Ordering::Release);
         }
@@ -1449,7 +1279,7 @@ mod tests {
         let mut couplings: Vec<(u64, u64)> = acc
             .shards
             .iter()
-            .flat_map(|s| s.couplings.live().map(|(_, k, v)| (k, v.to_bits())))
+            .flat_map(|s| s.couplings.iter().map(|(k, &v)| (k.0, v.to_bits())))
             .collect();
         couplings.sort_unstable();
         (ground, couplings, acc.area().to_bits())
@@ -1591,7 +1421,7 @@ mod tests {
                     for (s, shard) in shards.iter_mut().enumerate().rev() {
                         for (buckets, end) in &chunks {
                             shard.apply_grouped(&buckets[s], SHARD_SHIFT, last);
-                            shard.finalize(*end, min);
+                            shard.finalize(*end, min, last);
                         }
                     }
                     assert_eq!(finished(acc, &sizes), want, "{min} {chunk_units}");
@@ -1660,37 +1490,6 @@ mod tests {
     }
 
     #[test]
-    fn finalized_slots_are_reused_and_the_table_shrinks_to_the_open_keys() {
-        let mut table = Couplings::new();
-        // Keys come and go: at most 3,000 are open at once.
-        let mut open = std::collections::VecDeque::new();
-        for k in 0..60_000u64 {
-            let key = k * 0x1_0000_0001 % 1_000_003;
-            let (i, new) = table.find_or_insert(key, || k as u32);
-            assert!(new);
-            table.set(i, k as f64);
-            open.push_back((i, key, k));
-            if open.len() > 3_000 {
-                let (i, key, v) = open.pop_front().unwrap();
-                assert_eq!(table.slot(i).key(), key);
-                assert_eq!(table.get(i).to_bits(), (v as f64).to_bits());
-                table.remove(i);
-            }
-        }
-        assert_eq!(table.open, 3_000);
-        assert!(table.len <= 3_001, "{}", table.len);
-        for &(i, key, v) in &open {
-            assert_eq!(table.find_or_insert(key, || 0), (i, false));
-            assert_eq!(table.get(i).to_bits(), (v as f64).to_bits());
-        }
-        let mut live: Vec<u64> = table.live().map(|(_, k, _)| k).collect();
-        live.sort_unstable();
-        let mut want: Vec<u64> = open.iter().map(|o| o.1).collect();
-        want.sort_unstable();
-        assert_eq!(live, want);
-    }
-
-    #[test]
     fn null_ground_records_change_no_accumulator_bit() {
         let nodes = 97usize;
         // Every ground record is followed by +0.0, by -0.0, or by a
@@ -1733,23 +1532,22 @@ mod tests {
         assert_eq!(bits(&acc, nodes), want);
         // A transcript stores none of them; its split records give the
         // same bits.
-        let mut stored = Vec::new();
+        let mut buckets = vec![Vec::new(); SHARDS];
+        let mut distinct = vec![0; SHARDS];
         let mut transcript = Transcript {
-            ops: &mut stored,
+            buckets: &mut buckets,
+            distinct: &mut distinct,
+            shift: SHARD_SHIFT,
+            count: 0,
             cap: usize::MAX,
         };
         for &op in &ops {
             assert!(transcript.op(op).is_ok());
         }
-        assert_eq!(stored.len(), ops.len() - nulls);
+        assert_eq!(transcript.count, ops.len() - nulls);
         let mut acc = Accumulators::new(nodes, 0.0, Vec::new(), 0, 0.0).unwrap();
-        for chunk in stored.chunks(777) {
-            let mut buckets = vec![Vec::new(); SHARDS];
-            let mut distinct = vec![0; SHARDS];
-            split(chunk, SHARD_SHIFT, &mut buckets, &mut distinct);
-            for (s, shard) in acc.shards.iter_mut().enumerate() {
-                shard.apply_grouped(&buckets[s], SHARD_SHIFT, &[]);
-            }
+        for (s, shard) in acc.shards.iter_mut().enumerate() {
+            shard.apply_grouped(&buckets[s], SHARD_SHIFT, &[]);
         }
         assert_eq!(bits(&acc, nodes), want);
     }

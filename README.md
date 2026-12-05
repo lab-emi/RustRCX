@@ -56,7 +56,7 @@ All measurements come from reproducible black-box runs on real official foundry 
 | `rustrcx-core` | Exact `i64` DBU geometry, post-route 2.5D strip RC engine (`PassiveInstanceSource` zero-copy trait for `RustROAD`), and fast local bounding-box coupling hotspot inspector. |
 | `rustrcx-profile` | Foundry-calibrated `min`/`nom`/`max` `ProcessStack` presets (`SKY130A`, `IHP SG13G2`, `GF180MCU D`), Magic `.tech` parser (with GF180 placeholder guard), OpenRCX `.rules` parser, Tech LEF & `rustroad.rc-profile.v1` binder. |
 | `rustrcx-formats` | Deterministic parallel streamed IEEE 1481 SPEF writer, SPICE PEX subcircuit writer (`C`/`CC`/`R`/`RC`/`RCC`), and `rustrcx.overlay.v1` / `rustrcx.extract.v1` JSON schemas. |
-| `rustrcx-gds` | Clean-room GDSII/`.gds.gz` reader & flattener (`--cut`), spatial-grid parallel polygon booleans, exposed-edge seam cancellation, connectivity, MOSFET/MIM/poly-R device extraction, shielded 2.5D capacitance, and 2D FVM Schur-complement sheet resistance. |
+| `rustrcx-gds` | Clean-room GDSII/`.gds.gz` reader & flattener (`--cut`), hierarchical device extraction, polygon booleans, bulk connectivity diagnostics, shielded 2.5D capacitance, and 2D FVM sheet resistance. |
 | `rustrcx-solver` | Native 3D layered-dielectric finite-volume Laplace solver (`fd3d`), 3D Hess-Smith BEM solver (`bem3d`), hybrid 2.5D/3D orchestrator, $O(N)$ degree-guarded TICER reduction, and $Y(j\omega)$ admittance verifier. |
 | `rustrcx-cli` | Unified `rustrcx` single binary (`extract-gds`, `solve3d`, `inspect-region`, `list-cells`) with `--json` structured receipts. |
 
@@ -76,6 +76,10 @@ cargo build --release -p rustrcx-cli
   --engine 2.5d --mode rcc \
   --out-spice out.spice --out-spef out.spef --out-overlay overlay.json
 
+# Hierarchical device and interconnect extraction for LVS
+./target/release/rustrcx extract-gds chip.gds \
+  --hierarchical --pdk ihp-sg13g2 --out-spice chip.cdl --json
+
 # Native 3D layered-dielectric Laplace extraction + TICER reduction + 1 MHz–10 GHz Y(jw) check
 ./target/release/rustrcx extract-gds chip.gds \
   --cell sg13g2_inv_1 --pdk ihp-sg13g2 \
@@ -93,9 +97,9 @@ rustlayout pex chip.oas --pdk auto --engine hybrid --mode rcc --out-spice out.sp
 
 ## Scope & Current Limits
 
-- **Device coverage**: Recognizes LV/HV NMOS and PMOS (with `W`, `L`, `AS`, `AD`, `PS`, `PD`, `NF`, bulk), MIM capacitors (`XCMIM`), and poly resistors (`RPOLY`). Bipolar transistors (BJT/HBT), spiral inductors, varactors, and full hierarchical LVS schematic-vs-layout comparison remain outside current scope.
+- Device extraction recognizes LV/HV MOSFETs, marked bipolar transistors, varactors and MOS capacitors, marked junction diodes, MIM capacitors, and poly resistors. Bulk diagnostics identify missing contacts, wrong-rail ties, and shorts between well bias nets.
 - **3D solver scaling**: `3d-fd` and `3d-bem` target cell-, bus-, and critical-net-scale 3D structures (`hybrid` mode automatically applies `3d-fd` to cells `≤ 64` nets and uses multi-core shielded `2.5d` + 2D FVM for large SRAM/SoC macros).
-- **Flattened SRAM RAM**: On the 30,764-MOSFET `RM_IHPSG13_2P_64x22_c2` macro, RustRCX extracts every transistor and 314,664 distributed FVM resistors flat in `7.61 s` using `1,099 MiB` RSS; Magic uses less RAM (`186 MiB`) by staying hierarchical and omitting `extresist` (`44.58 s`). Hierarchical subcell caching for repeated SRAM bitcells is planned for a future release.
+- Hierarchical device extraction caches master channels and exports subcircuit instances. The installed IHP SRAM gate checks 30,764 MOSFETs, connectivity, deterministic SPICE, wall time, and peak RSS. [Release gate commands](docs/cli.md#phase-6a-release-gates)
 
 ## License
 

@@ -46,9 +46,12 @@
 ### 1. Exact Integer-DBU Geometry & Connectivity (`rustrcx-gds`)
 
 - **GDSII Reader & Flattener**: Pure-Rust `.gds` / `.gds.gz` parser with exact `D4` transforms, bounded `AREF` expansion, DAG cycle detection, and hierarchical blackboxing (`--cut CELL[=PREFIX]`).
-- **Spatial-Grid Connected-Component Boolean Algebra (`poly.rs`)**: `union_rects` (`OR`), `intersect_rects` (`AND`), and `subtract_rect_sets` (`DIFF`) partition shapes via an adaptive 2D spatial grid so non-overlapping shapes pass through in `O(1)` while overlapping clusters solve in parallel via exact `O((M + K) log M)` `BTreeMap` scanlines.
+- **Connected-Component Boolean Algebra** uses a rectangle bounding-volume hierarchy to find potentially touching shapes. Independent components are partitioned by exact integer scanlines.
 - **Exposed Boundary-Edge Extraction**: Cancels internal abutting seams between co-net rectangles so perimeter, fringe, and sidewall capacitance never double-counts interior edges.
 - **Device Recognition**: Splits `diff \ gate` before net connectivity so MOSFET source and drain remain distinct nets, recognizing LV/HV NMOS/PMOS (exact `W`, `L`, `AS`, `AD`, `PS`, `PD`, `NF`, bulk), MIM capacitors (`XCMIM`), and poly resistors (`RPOLY`), while excluding intrinsic MOSFET gate oxide (`Cox`/`CGSO`/`CGDO`) and MIM plate overlap from extrinsic PEX double-counting.
+
+- Foundry layer rules also describe BJTs and HBTs, varactors and MOS capacitors, and marked junction diodes. Well and substrate regions trace contacted taps to report floating bodies, wrong-rail ties, and shorts.
+- **Hierarchical Extraction** recognizes reusable channel geometry in dependency order. A conductor overlay stitches nets across placements and re-extracts changed channel geometry where the masks meet. The result includes canonical SPICE subcircuits and a physical flat netlist with integer DBU coordinates.
 
 ### 2. Multi-Layer Shielded 2.5D Capacitance (`pex25d.rs`)
 
@@ -68,6 +71,10 @@
 - **3D Layered-Dielectric Finite-Volume Laplace (`fd3d.rs`)**: Solves `∇ · (ε(z) ∇φ) = 0` on a geometrically graded 3D rectilinear grid strictly aligned with every conductor face and dielectric stratum boundary, in parallel across net excitations via Rayon. Achieves `< 1e-7 fF` Maxwell symmetry and `< 1e-6` agreement against analytical multi-dielectric parallel-plate theory.
 - **3D Boundary Element Method (`bem3d.rs`)**: Solves the first-kind single-layer boundary integral equation using the analytical Hess-Smith rectangular panel potential integral, ground-plane method of images, and restarted GMRES (validated to `< 2%` on the classical unit-cube free-space benchmark `0.660678`).
 - **Worklist TICER Reduction & `Y(jω)` Verification (`reduce.rs`, `admittance.rs`)**: `O(N)` degree-guarded (`deg ≤ 4`) Sheehan TICER reduction preserving every port/device terminal, DC conductance, and total capacitance, paired with complex Schur-complement `Y(jω) = G + jωC` multi-frequency Frobenius-norm error verification.
+
+### 5. Routed DEF Extraction (`rustrcx-core`)
+
+Wire rectangles are grouped by layer and orientation, then sorted by occupied track and interval start. Prefix maxima bound the search for overlapping intervals. Parallel workers compute bounded strip records, and fixed shards apply each packed endpoint pair's contributions in strip order to preserve exact SPEF output. Completed pairs leave the live accumulator as soon as both endpoints are finished.
 
 ## Multi-Corner PDK Support (`rustrcx-profile`)
 

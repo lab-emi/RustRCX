@@ -12,7 +12,7 @@
 //! parallel chunks record them and apply the records in unit order, so every
 //! accumulator sees the identical sequence of f64 additions at any thread
 //! count.
-use super::index::GridIndex;
+use super::index::TrackIndex;
 use super::{
     ExtractInput, ExtractLimits, ExtractStats, InstanceGeometry, NodeIds, Owner, PassiveOwner,
     PieceInfo, RcLayer, RcTech, Run, Shape, Shapes, body_rect, budget, conductor_strip,
@@ -197,7 +197,7 @@ pub(super) struct LayerInfo<'a> {
 pub(super) struct Ctx<'c, 'a> {
     pub tech: &'a RcTech,
     pub shapes: &'c Shapes<'a>,
-    pub grid: &'c GridIndex,
+    pub grid: &'c TrackIndex,
     pub instances: Option<&'c InstanceGeometry<'a>>,
     pub routing_layers: &'c [u32],
     pub limits: &'c ExtractLimits,
@@ -209,6 +209,7 @@ pub(super) struct Ctx<'c, 'a> {
     pub pin_nodes: &'c HashMap<u32, (u32, u32), BuildFx>,
     pub net_index: &'c HashMap<u32, usize, BuildFx>,
     pub nodes: &'c NodeIds,
+    pub crossover_fringe: HashMap<(u32, u32), [f64; 2], BuildFx>,
     /// Count passive strips that cannot record anything without sweeping
     /// them (`passive_without_plates`).
     pub passive_shortcut: bool,
@@ -223,7 +224,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
     pub(super) fn new(
         input: &ExtractInput<'a>,
         shapes: &'c Shapes<'a>,
-        grid: &'c GridIndex,
+        grid: &'c TrackIndex,
         instances: Option<&'c InstanceGeometry<'a>>,
         routing_layers: &'c [u32],
         limits: &'c ExtractLimits,
@@ -276,6 +277,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             pin_nodes,
             net_index,
             nodes,
+            crossover_fringe: HashMap::default(),
             passive_shortcut: true,
             layers,
             metal_layer,
@@ -579,7 +581,7 @@ fn visit_layer(
 ) -> Result<bool> {
     let shapes = ctx.shapes;
     let grid = ctx.grid;
-    if !grid.visit(layer, q, ctx.limits, work, |id, rect| {
+    if !grid.visit_lateral(layer, q, ctx.limits, work, |id, rect| {
         Ok(match filter(id, rect) {
             0 => true,
             flags => take(
@@ -802,100 +804,45 @@ fn pair_candidates(
     if !gathered {
         gather_other(ctx, x, cap, sc, work)?;
     }
-    // One own-layer query covers both lateral windows; each hit is tested
-    // with each strip's own predicate.
+    // Sweep each lateral window independently. The overlap belongs to the
+    // first sweep, so the bounding box between the two arms is never visited.
     let (qx, cx0, cx1) = window(x, w);
     let (qy, cy0, cy1) = window(y, w);
-    let union = Rect {
-        lx: qx.lx.min(qy.lx),
-        ly: qx.ly.min(qy.ly),
-        ux: qx.ux.max(qy.ux),
-        uy: qx.uy.max(qy.uy),
-    };
     let base = sc.other.len();
-    let flags_of = |id: u32, r: Rect| {
-        u8::from(accepts(x, Some((cx0, cx1)), id, r))
-            | u8::from(accepts(y, Some((cy0, cy1)), id, r)) << 1
-    };
-    // The grid part: the x window, then the y window for hits the x strip
-    // does not accept (every x hit strictly intersects the x window), so
-    // each hit is taken once with both flags; the union's cells and entries
-    // are charged exactly as one union query. A candidate cap reached here
-    // replays the original union query from the original work count, so
-    // the outcome and its work are the original's.
-    if ctx.instances.is_none() {
-        let charge = ctx.grid.query_work(x.layer, union, ctx.limits)?;
-        let own = &mut sc.own;
-        own.clear();
-        let (mut nx, mut ny) = (0usize, 0usize);
-        let mut fits = true;
-        for (part, q) in [(1u8, qx), (2u8, qy)] {
-            let complete = ctx.grid.visit_uncharged(x.layer, q, |id, r| {
-                // A hit strictly intersects this part's window, which is
-                // exactly its strip's predicate apart from the strip's own
-                // shape; only the other strip's predicate is evaluated.
-                if id == x.shape {
-                    return Ok(true);
-                }
-                let flags = if part == 1 {
-                    1 | u8::from(accepts(y, Some((cy0, cy1)), id, r)) << 1
-                } else if accepts(x, Some((cx0, cx1)), id, r) {
-                    // Taken with both flags from the x window.
-                    return Ok(true);
-                } else {
-                    2
-                };
-                nx += usize::from(flags & 1);
-                ny += usize::from(flags >> 1);
-                if base + nx.max(ny) > cap {
-                    fits = false;
-                    return Ok(false);
-                }
-                own.push((
-                    Cand {
-                        id,
-                        shape: shape_of(ctx, id, x.layer, r),
-                    },
-                    flags,
-                ));
-                Ok(true)
-            })?;
-            if !complete {
-                break;
-            }
-        }
-        if fits {
-            *work = work
-                .checked_add(charge)
-                .filter(|&n| n <= ctx.limits.max_work)
-                .ok_or_else(|| budget("extraction grid-index work"))?;
-            return Ok(base + nx.max(ny));
-        }
-    }
     let own = &mut sc.own;
     own.clear();
     let (mut nx, mut ny) = (0usize, 0usize);
     let mut over = 0usize;
-    let complete = visit_layer(
-        ctx,
-        &mut sc.instances,
-        x.layer,
-        union,
-        work,
-        flags_of,
-        |c, flags| {
-            nx += usize::from(flags & 1);
-            ny += usize::from(flags >> 1);
-            if base + nx.max(ny) > cap {
-                over = base + nx.max(ny);
-                return false;
-            }
-            own.push((c, flags));
-            true
-        },
-    )?;
-    if over > 0 || !complete {
-        return Err(over_cap(ctx.limits, over.max(base + 1)));
+    for (part, q) in [(1u8, qx), (2u8, qy)] {
+        let complete = visit_layer(
+            ctx,
+            &mut sc.instances,
+            x.layer,
+            q,
+            work,
+            |id, r| {
+                let a = accepts(x, Some((cx0, cx1)), id, r);
+                let b = accepts(y, Some((cy0, cy1)), id, r);
+                if (part == 1 && a) || (part == 2 && b && !a) {
+                    u8::from(a) | u8::from(b) << 1
+                } else {
+                    0
+                }
+            },
+            |c, flags| {
+                nx += usize::from(flags & 1);
+                ny += usize::from(flags >> 1);
+                if base + nx.max(ny) > cap {
+                    over = base + nx.max(ny);
+                    return false;
+                }
+                own.push((c, flags));
+                true
+            },
+        )?;
+        if !complete {
+            return Err(over_cap(ctx.limits, over.max(base + 1)));
+        }
     }
     Ok(base + nx.max(ny))
 }
@@ -1491,6 +1438,7 @@ enum Target {
 #[derive(Clone, Copy)]
 struct Partial {
     target: Target,
+    fringe: [f64; 2],
     /// By `2 * partner end + own end` (a passive strip has one own end).
     sums: [f64; 4],
     /// Bit per slot of `sums` that received a contribution.
@@ -2242,6 +2190,11 @@ fn contribute(
             } else {
                 routed_target(ctx, run, shape)
             },
+            fringe: ctx
+                .crossover_fringe
+                .get(&(run.layer, shape.layer))
+                .copied()
+                .unwrap_or([0.0; 2]),
             sums: [0.0; 4],
             hit: 0,
             count: 0,
@@ -2351,6 +2304,9 @@ impl Sums {
                             Some(a) => Op::couple(a, b, value),
                             None => Op::ground(b, value),
                         })?;
+                        if let Some(a) = node {
+                            emit_fringe(sink, a, b, value, p.fringe)?;
+                        }
                     }
                 }
                 return Ok(());
@@ -2370,13 +2326,26 @@ impl Sums {
             for (end, &b) in nodes.iter().enumerate() {
                 for (own, a) in [g_lo, g_hi].into_iter().enumerate() {
                     if p.hit & (1 << (2 * end + own)) != 0 {
-                        sink.op(Op::couple(a, b, p.sums[2 * end + own]))?;
+                        let pf = p.sums[2 * end + own];
+                        sink.op(Op::couple(a, b, pf))?;
+                        emit_fringe(sink, a, b, pf, p.fringe)?;
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+#[inline]
+fn emit_fringe(sink: &mut impl Sink, a: u32, b: u32, pf: f64, fraction: [f64; 2]) -> Flow {
+    if fraction[0] != 0.0 {
+        sink.op(Op::ground(a, -fraction[0] * pf))?;
+    }
+    if fraction[1] != 0.0 {
+        sink.op(Op::ground(b, -fraction[1] * pf))?;
+    }
+    Ok(())
 }
 
 /// Records a strip's partial sums at its own nodes (`Sums::emit`).
@@ -2439,6 +2408,7 @@ mod tests {
     fn partial(target: Target) -> Partial {
         Partial {
             target,
+            fringe: [0.0; 2],
             sums: [0.0; 4],
             hit: 0,
             count: 0,

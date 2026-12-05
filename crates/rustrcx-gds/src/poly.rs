@@ -1,8 +1,8 @@
 //! Exact integer-DBU 2D orthogonal polygon boolean algebra, scanline slab
 //! decomposition, and exposed boundary-edge extraction.
 
+use crate::spatial::RectIndex;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use rustrcx_core::geom::Rect;
 use std::collections::BTreeMap;
 
@@ -156,73 +156,6 @@ fn merge_vertical_slabs(mut rects: Vec<Rect>) -> Vec<Rect> {
     out
 }
 
-/// Internal fast 2D spatial hash grid for O(N) rectangle overlap/boolean queries.
-struct PolyGrid {
-    cell: i64,
-    bins: FxHashMap<(i64, i64), Vec<usize>>,
-    oversized: Vec<usize>,
-}
-
-impl PolyGrid {
-    fn build(rects: &[Rect]) -> Self {
-        // Choose adaptive cell size ~4x typical rectangle size so each rect touches 1-4 bins.
-        let mut spans: Vec<i64> = rects
-            .iter()
-            .step_by((rects.len() / 512).max(1))
-            .map(|r| r.width().max(r.height()).max(1))
-            .collect();
-        spans.sort_unstable();
-        let med = spans.get(spans.len() / 2).copied().unwrap_or(1000);
-        let cell = (med.saturating_mul(4)).clamp(200, 100_000);
-        let mut bins: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
-        let mut oversized = Vec::new();
-        for (i, r) in rects.iter().enumerate() {
-            let x0 = r.lx.div_euclid(cell);
-            let x1 = r.ux.div_euclid(cell);
-            let y0 = r.ly.div_euclid(cell);
-            let y1 = r.uy.div_euclid(cell);
-            if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 1024 {
-                oversized.push(i);
-                continue;
-            }
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    bins.entry((x, y)).or_default().push(i);
-                }
-            }
-        }
-        Self {
-            cell,
-            bins,
-            oversized,
-        }
-    }
-
-    fn query(&self, r: Rect, out: &mut Vec<usize>) {
-        out.clear();
-        out.extend_from_slice(&self.oversized);
-        let x0 = r.lx.div_euclid(self.cell);
-        let x1 = r.ux.div_euclid(self.cell);
-        let y0 = r.ly.div_euclid(self.cell);
-        let y1 = r.uy.div_euclid(self.cell);
-        if (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 4096 {
-            for list in self.bins.values() {
-                out.extend_from_slice(list);
-            }
-        } else {
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    if let Some(list) = self.bins.get(&(x, y)) {
-                        out.extend_from_slice(list);
-                    }
-                }
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-    }
-}
-
 /// Exact scanline union of a single connected cluster of rectangles using `BTreeMap`
 /// active X-intervals (`O((M + K) log M)`).
 fn union_cluster_scanline(valid: &[Rect]) -> Vec<Rect> {
@@ -283,7 +216,7 @@ fn union_cluster_scanline(valid: &[Rect]) -> Vec<Rect> {
 
 /// Compute the exact canonical disjoint union of a set of rectangles (`OR`).
 ///
-/// Uses spatial-grid connected-component partitioning so non-overlapping shapes bypass
+/// Uses spatial connected-component partitioning so non-overlapping shapes bypass
 /// global scanline slicing in `O(1)` while overlapping clusters solve in parallel via
 /// exact Y-sweep with `BTreeMap` active X-interval merging.
 #[must_use]
@@ -297,8 +230,8 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
         return union_cluster_scanline(&valid);
     }
 
-    // Group strictly-overlapping rectangles into connected components via DSU + PolyGrid.
-    let grid = PolyGrid::build(&valid);
+    // Group strictly-overlapping rectangles into connected components using a spatial index.
+    let grid = rect_index(&valid);
     let mut parent: Vec<usize> = (0..n).collect();
     let find = |p: &mut [usize], mut x: usize| -> usize {
         while p[x] != x {
@@ -307,51 +240,58 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
         }
         x
     };
-    let mut hits = Vec::with_capacity(32);
     for (i, &ri) in valid.iter().enumerate() {
-        grid.query(ri, &mut hits);
-        for &j in &hits {
-            if j <= i {
-                continue;
-            }
-            if ri.overlaps(valid[j]) {
+        grid.visit(ri, |j| {
+            let j = j as usize;
+            if j > i && ri.overlaps(valid[j]) {
                 let a = find(&mut parent, i);
                 let b = find(&mut parent, j);
                 if a != b {
-                    parent[a] = b;
+                    parent[a.max(b)] = a.min(b);
                 }
+            }
+            true
+        });
+    }
+    drop(grid);
+
+    // Group indices without allocating a separate vector for each singleton.
+    let mut out = Vec::with_capacity(n);
+    let mut groups = Vec::new();
+    for (i, &r) in valid.iter().enumerate() {
+        let root = find(&mut parent, i);
+        if root == i && parent[i] == i {
+            out.push(r);
+        } else {
+            groups.push((root, i));
+        }
+    }
+    groups.par_sort_unstable();
+    // The representatives of non-singleton groups were included above; replace
+    // them with the canonical union of the whole cluster.
+    if !groups.is_empty() {
+        out.clear();
+        let mut member_groups = groups.chunk_by(|a, b| a.0 == b.0).peekable();
+        for (i, &r) in valid.iter().enumerate() {
+            if parent[i] != i {
+                continue;
+            }
+            if member_groups.peek().is_some_and(|group| group[0].0 == i) {
+                let group = member_groups.next().unwrap();
+                let mut cluster = Vec::with_capacity(group.len() + 1);
+                cluster.push(r);
+                cluster.extend(group.iter().map(|&(_, j)| valid[j]));
+                out.extend(union_cluster_scanline(&cluster));
+            } else {
+                out.push(r);
             }
         }
     }
-
-    let mut comps: FxHashMap<usize, Vec<Rect>> = FxHashMap::default();
-    for (i, &r) in valid.iter().enumerate() {
-        let root = find(&mut parent, i);
-        comps.entry(root).or_default().push(r);
-    }
-
-    let mut out = Vec::with_capacity(n);
-    let mut multi: Vec<Vec<Rect>> = Vec::new();
-    for cluster in comps.into_values() {
-        if cluster.len() == 1 {
-            out.push(cluster[0]);
-        } else {
-            multi.push(cluster);
-        }
-    }
-
-    let solved: Vec<Vec<Rect>> = if multi.len() >= 16 {
-        multi
-            .par_iter()
-            .map(|c| union_cluster_scanline(c))
-            .collect()
-    } else {
-        multi.iter().map(|c| union_cluster_scanline(c)).collect()
-    };
-    for s in solved {
-        out.extend(s);
-    }
     merge_vertical_slabs(out)
+}
+
+fn rect_index(rects: &[Rect]) -> RectIndex {
+    RectIndex::new(rects.iter().enumerate().map(|(i, &r)| (i as u32, r)))
 }
 
 /// Exact intersection (`A & B`) of two rectangle sets, returned as canonical disjoint rectangles.
@@ -364,39 +304,37 @@ pub fn intersect_rects(a: &[Rect], b: &[Rect]) -> Vec<Rect> {
     if b_valid.is_empty() {
         return Vec::new();
     }
-    let grid = PolyGrid::build(&b_valid);
+    let grid = rect_index(&b_valid);
     let raw: Vec<Rect> = if a.len() >= 512 {
         a.par_chunks(256)
-            .flat_map(|chunk| {
+            .flat_map_iter(|chunk| {
                 let mut local = Vec::new();
-                let mut hits = Vec::with_capacity(32);
                 for &ra in chunk {
                     if !ra.has_area() {
                         continue;
                     }
-                    grid.query(ra, &mut hits);
-                    for &j in &hits {
-                        if let Some(inter) = ra.intersection(b_valid[j]) {
+                    grid.visit(ra, |j| {
+                        if let Some(inter) = ra.intersection(b_valid[j as usize]) {
                             local.push(inter);
                         }
-                    }
+                        true
+                    });
                 }
                 local
             })
             .collect()
     } else {
         let mut local = Vec::new();
-        let mut hits = Vec::with_capacity(32);
         for &ra in a {
             if !ra.has_area() {
                 continue;
             }
-            grid.query(ra, &mut hits);
-            for &j in &hits {
-                if let Some(inter) = ra.intersection(b_valid[j]) {
+            grid.visit(ra, |j| {
+                if let Some(inter) = ra.intersection(b_valid[j as usize]) {
                     local.push(inter);
                 }
-            }
+                true
+            });
         }
         local
     };
@@ -413,24 +351,24 @@ pub fn subtract_rect_sets(a: &[Rect], b: &[Rect]) -> Vec<Rect> {
     if b_valid.is_empty() {
         return union_rects(a);
     }
-    let grid = PolyGrid::build(&b_valid);
+    let grid = rect_index(&b_valid);
     let out: Vec<Rect> = if a.len() >= 512 {
         a.par_chunks(256)
-            .flat_map(|chunk| {
+            .flat_map_iter(|chunk| {
                 let mut local = Vec::with_capacity(chunk.len());
-                let mut hits = Vec::with_capacity(32);
                 let mut covers = Vec::with_capacity(16);
                 for &ra in chunk {
                     if !ra.has_area() {
                         continue;
                     }
-                    grid.query(ra, &mut hits);
                     covers.clear();
-                    for &j in &hits {
-                        if ra.overlaps(b_valid[j]) {
-                            covers.push(b_valid[j]);
+                    grid.visit(ra, |j| {
+                        if ra.overlaps(b_valid[j as usize]) {
+                            covers.push(b_valid[j as usize]);
                         }
-                    }
+                        true
+                    });
+                    covers.sort_unstable_by_key(|r| (r.lx, r.ux, r.ly, r.uy));
                     if covers.is_empty() {
                         local.push(ra);
                     } else {
@@ -442,19 +380,19 @@ pub fn subtract_rect_sets(a: &[Rect], b: &[Rect]) -> Vec<Rect> {
             .collect()
     } else {
         let mut local = Vec::with_capacity(a.len());
-        let mut hits = Vec::with_capacity(32);
         let mut covers = Vec::with_capacity(16);
         for &ra in a {
             if !ra.has_area() {
                 continue;
             }
-            grid.query(ra, &mut hits);
             covers.clear();
-            for &j in &hits {
-                if ra.overlaps(b_valid[j]) {
-                    covers.push(b_valid[j]);
+            grid.visit(ra, |j| {
+                if ra.overlaps(b_valid[j as usize]) {
+                    covers.push(b_valid[j as usize]);
                 }
-            }
+                true
+            });
+            covers.sort_unstable_by_key(|r| (r.lx, r.ux, r.ly, r.uy));
             if covers.is_empty() {
                 local.push(ra);
             } else {

@@ -16,3 +16,8 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rustrcx-formats.workspace = true
+rustrcx-profile.workspace = true
+rustrcx-solver.workspace = true

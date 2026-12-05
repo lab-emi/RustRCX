@@ -319,6 +319,9 @@ name = "rustrcx-core"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "rustrcx-formats",
+ "rustrcx-profile",
+ "rustrcx-solver",
  "serde",
  "serde_json",
  "sha2",

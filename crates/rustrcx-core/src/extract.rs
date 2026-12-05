@@ -4,10 +4,11 @@
 //! access points) plus every other conductor shape on the routing layers. The
 //! geometry stays integer DBU; resistance and capacitance are f64 (ohm, pF).
 //! Nothing here enumerates paths: each net is one graph walk, each straight
-//! wire run is one resistor, and neighbour search is a bounded binned query.
-//! Model, budgets and the memory estimate are in docs/extraction.md.
+//! wire run is one resistor, and neighbour search is a bounded track interval sweep.
+//! See docs/architecture.md for the routed extraction model.
 use crate::ir::{
     BuildFx, InstanceQueryScratch, PassiveInstanceSource, RouteLayer, RouteVia, Routes, Terminal,
+    Wire,
 };
 use crate::{Error, Rect, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -149,7 +150,7 @@ pub struct ExtractLimits {
     /// default of 64. A non-zero value also forces the chunked path on one
     /// thread. Test knob: results are identical for every value.
     pub tile_units: usize,
-    /// Spatial-bin entries.
+    /// Entries in the track index and the same-net construction index.
     pub max_bin_entries: usize,
     /// Straight runs longer than this are split at existing lattice nodes (DBU).
     pub max_segment_length: i64,
@@ -361,7 +362,7 @@ fn extraction_bin(input: &ExtractInput<'_>) -> Result<i64> {
         .map(|c| c.rows[c.rows.len() - 1][0])
         .fold(0.0f64, f64::max);
     let size = (window * input.tech.dbu_per_um).ceil().max(1.0);
-    if !size.is_finite() || size > (i64::MAX / 2) as f64 {
+    if !size.is_finite() || size > MAX_ROUTE_COORD as f64 {
         return Err(budget("extraction bin size"));
     }
     Ok((size as i64) * 2)
@@ -389,17 +390,10 @@ fn instance_query_bin(input: &ExtractInput<'_>) -> Result<i64> {
     Ok((size as i64) * 2)
 }
 
-fn bin_count(bounds: &[Option<Rect>], bin: i64, cap: usize) -> u64 {
-    let cap = cap as u128;
-    let mut total = 0u128;
-    for rect in bounds.iter().flatten() {
-        let width =
-            (i128::from(rect.ux.div_euclid(bin)) - i128::from(rect.lx.div_euclid(bin)) + 1) as u128;
-        let height =
-            (i128::from(rect.uy.div_euclid(bin)) - i128::from(rect.ly.div_euclid(bin)) + 1) as u128;
-        total = total.saturating_add(width.saturating_mul(height)).min(cap);
-    }
-    total as u64
+const MAX_ROUTE_COORD: i64 = i64::MAX / 8;
+
+fn valid_coordinate(c: i64) -> bool {
+    (-MAX_ROUTE_COORD..=MAX_ROUTE_COORD).contains(&c)
 }
 
 fn conductor_bounds(input: &ExtractInput<'_>, limits: &ExtractLimits) -> Result<Vec<Option<Rect>>> {
@@ -409,11 +403,15 @@ fn conductor_bounds(input: &ExtractInput<'_>, limits: &ExtractLimits) -> Result<
         work = work
             .checked_add(1)
             .filter(|&n| n <= limits.max_work)
-            .ok_or_else(|| budget("extraction bin estimate work"))?;
+            .ok_or_else(|| budget("extraction conductor bounds work"))?;
         let item = bounds
             .get_mut(layer as usize)
             .ok_or_else(|| invalid("extraction shape layer"))?;
-        if !rect.valid() {
+        if !rect.valid()
+            || ![rect.lx, rect.ly, rect.ux, rect.uy]
+                .into_iter()
+                .all(valid_coordinate)
+        {
             return Err(invalid("extraction shape bounds"));
         }
         if input.layers[layer as usize].vertical.is_none() {
@@ -454,6 +452,12 @@ fn conductor_bounds(input: &ExtractInput<'_>, limits: &ExtractLimits) -> Result<
     {
         include(patch.layer, patch.rect)?;
     }
+    if input.routes.access.iter().any(|a| {
+        input.extracts(a.net)
+            && (a.layer as usize >= input.layers.len() || !a.at.into_iter().all(valid_coordinate))
+    }) {
+        return Err(invalid("extraction pin access coordinate or layer"));
+    }
     for shape in input.passive {
         include(shape.layer, shape.rect)?;
     }
@@ -473,7 +477,7 @@ fn query_extent_fits(bounds: Rect, bin: i64, window: i64, cap: usize) -> bool {
 }
 
 /// Allowance of the spatial structures that are never alive together: the
-/// same-net lists during metal construction, then the retained-shape grid,
+/// same-net lists during metal construction, then the retained track index,
 /// with any unused remainder lending room to parallel strip scratch.
 fn index_allowance(limits: &ExtractLimits) -> u64 {
     (limits.max_bin_entries as u64).saturating_mul(24)
@@ -485,14 +489,12 @@ fn memory_estimate(input: &ExtractInput<'_>, limits: &ExtractLimits) -> Result<E
     let held = held.saturating_add(held.div_ceil(4));
     let bin = extraction_bin(input)?;
     let bounds = conductor_bounds(input, limits)?;
-    let populated = bin_count(&bounds, bin, limits.max_bin_entries);
     let working = (limits.max_nodes as u64)
         .saturating_mul(64)
         .saturating_add((limits.max_elements as u64).saturating_mul(16))
         .saturating_add((limits.max_shapes as u64).saturating_mul(320))
         .saturating_add((limits.max_couplings as u64).saturating_mul(128))
         .saturating_add(index_allowance(limits))
-        .saturating_add(populated.saturating_mul(96))
         .saturating_add(
             (input
                 .routes
@@ -654,6 +656,7 @@ impl PhaseProfile {
                     "open_coupling_peak": strips.open_peak,
                     "grid_entries": grid.0,
                     "grid_bytes": grid.1,
+                    "geometry_index": "track_intervals",
                     "same_net_bucketed_lists": net_bins.0,
                     "same_net_bucket_entries": net_bins.1,
                     "peak_rss_bytes": crate::memory::peak_rss_bytes(),
@@ -740,6 +743,36 @@ struct Run {
     node_hi: u32,
 }
 impl Run {
+    fn body(net: u32, a: Key, b: Key, nodes: [u32; 2], width: i64) -> Self {
+        let vertical = a.1 == b.1;
+        let (pa, pb, cross) = if vertical {
+            (a.2, b.2, a.1)
+        } else {
+            (a.1, b.1, a.2)
+        };
+        let [node_lo, node_hi] = if pa <= pb {
+            nodes
+        } else {
+            [nodes[1], nodes[0]]
+        };
+        let half = width / 2;
+        Self {
+            net,
+            layer: a.0,
+            vertical,
+            lo: pa.min(pb),
+            hi: pa.max(pb),
+            minus: cross - half,
+            plus: cross + half,
+            // The body's shape index is assigned at merge.
+            shape: 0,
+            piece: false,
+            passive: None,
+            node_lo,
+            node_hi,
+        }
+    }
+
     /// Centre across the axis. Exact for every strip: a wire body has
     /// `minus = cross - w/2` and `plus = cross + w/2` (integer halves), and
     /// pieces and passive strips define their centre this way.
@@ -980,6 +1013,10 @@ fn um(tech: &RcTech, dbu: i64) -> f64 {
     dbu as f64 / tech.dbu_per_um
 }
 
+fn wire_ohm(tech: &RcTech, layer: &RcLayer, length: i64) -> f64 {
+    layer.sheet_ohm * um(tech, length) / um(tech, layer.width)
+}
+
 /// Where one net's tree computation stopped, relative to the cumulative
 /// budget checks of the serial loop (replayed in net order at merge).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1178,6 +1215,79 @@ impl NetRecords {
 
 type NetLists<'m> = (&'m NetRecords, &'m NetRecords, &'m NetRecords);
 
+/// One unsplit edge with distinct endpoint pins already has its tree order.
+/// Other nets use the graph builder, which also owns input error reporting.
+fn single_wire_tree(
+    input: &ExtractInput<'_>,
+    limits: &ExtractLimits,
+    terminals: &HashMap<u32, &Terminal>,
+    wire: &Wire,
+    access: &[usize],
+) -> Option<NetTree> {
+    let [x0, y0] = wire.start;
+    let [x1, y1] = wire.end;
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let length = dx + dy;
+    if length == 0 || length > limits.max_segment_length || (dx != 0 && dy != 0) {
+        return None;
+    }
+    let model = layer_model(input, wire.layer).ok()?;
+    let mut pins_at = [None; 2];
+    let mut driver = None;
+    for &i in access {
+        let a = &input.routes.access[i];
+        let t = terminals.get(&a.pin)?;
+        let end = match a.at {
+            p if p == wire.start => 0,
+            p if p == wire.end => 1,
+            _ => return None,
+        };
+        if a.layer != wire.layer
+            || t.net != wire.net
+            || pins_at[end].replace(a.pin).is_some()
+            || (t.driver && driver.replace(end).is_some())
+        {
+            return None;
+        }
+    }
+    let root = driver?;
+    let from = pins_at[root]?;
+    let to = pins_at[1 - root];
+    let mut pins = Vec::with_capacity(access.len());
+    pins.push((from, 0));
+    if let Some(pin) = to {
+        pins.push((pin, 1));
+    }
+    let ohm = wire_ohm(input.tech, model, length);
+    Some(NetTree {
+        rc: RcNet {
+            net: wire.net,
+            nodes: vec![
+                RcNode::Pin(from),
+                to.map_or(RcNode::Internal(1), RcNode::Pin),
+            ],
+            ground: vec![0.0; 2],
+            resistors: vec![(0, 1, ohm)],
+        },
+        runs: vec![Run::body(
+            wire.net,
+            (wire.layer, x0, y0),
+            (wire.layer, x1, y1),
+            [root as u32, (1 - root) as u32],
+            model.width,
+        )],
+        pads: Vec::new(),
+        pins,
+        counts: NetCounts {
+            resistors: 1,
+            resistance: ohm,
+            lattice_wires: 1,
+            ..NetCounts::default()
+        },
+    })
+}
+
 /// One net's graph, straight runs, tree order, resistors, runs and pads.
 /// `probe` records the serial loop's budget checkpoints this net reached.
 fn net_tree(
@@ -1195,6 +1305,19 @@ fn net_tree(
     let net_access = access
         .get(net)
         .ok_or_else(|| invalid("routed net without pin access"))?;
+    if let ([wire], []) = (net_wires, net_vias)
+        && net_access.len() <= 2
+        && let Some(tree) =
+            single_wire_tree(input, limits, terminals, &routes.wires[*wire], net_access)
+    {
+        *probe = NetProbe {
+            stage: NetStage::Tail,
+            keys: 2,
+            wire: (tree.runs[0].hi - tree.runs[0].lo) as u64,
+            nodes: 2,
+        };
+        return Ok(tree);
+    }
     // Graph nodes in key order.
     let mut keys: Vec<Key> = Vec::with_capacity(2 * (net_wires.len() + net_vias.len()) + 1);
     for &i in net_wires {
@@ -1478,7 +1601,7 @@ fn net_tree(
         let m = layer_model(input, layer)?;
         let (ka, kb) = (point(a), point(b));
         let length = (ka.1 - kb.1).abs() + (ka.2 - kb.2).abs();
-        let ohm = m.sheet_ohm * um(input.tech, length) / um(input.tech, m.width);
+        let ohm = wire_ohm(input.tech, m, length);
         elems.push((a, b, ohm));
         probe.wire = probe
             .wire
@@ -1593,27 +1716,13 @@ fn net_tree(
     let mut pads = Vec::new();
     // Straight runs with tree-order end nodes.
     for &(a, b, layer) in &run_ends {
-        let (ka, kb) = (point(a), point(b));
-        let vertical = ka.1 == kb.1;
-        let (pa, pb) = if vertical { (ka.2, kb.2) } else { (ka.1, kb.1) };
-        let (lo_node, hi_node) = if pa <= pb { (a, b) } else { (b, a) };
-        let cross = if vertical { ka.1 } else { ka.2 };
-        let half = input.layers[layer as usize].width / 2;
-        runs.push(Run {
+        runs.push(Run::body(
             net,
-            layer,
-            vertical,
-            lo: pa.min(pb),
-            hi: pa.max(pb),
-            minus: cross - half,
-            plus: cross + half,
-            // Assigned at merge (the body's index).
-            shape: 0,
-            piece: false,
-            passive: None,
-            node_lo: local[lo_node as usize],
-            node_hi: local[hi_node as usize],
-        });
+            point(a),
+            point(b),
+            [local[a as usize], local[b as usize]],
+            input.layers[layer as usize].width,
+        ));
     }
     // Via landing-pad metal of this net, at the via's node on each layer.
     for &i in net_vias {
@@ -2469,7 +2578,7 @@ fn add_passive_strips(
     limits: &ExtractLimits,
     built: &mut Built,
     shapes: &Shapes<'_>,
-    grid: &index::GridIndex,
+    grid: &index::TrackIndex,
     stats: &mut ExtractStats,
 ) -> Result<()> {
     let routing: Vec<u32> = (0..input.layers.len() as u32)
@@ -2513,7 +2622,7 @@ fn add_passive_strips(
 /// count. Returns the marks and the parallel scratch bytes used.
 fn virtual_crossings(
     shapes: &Shapes<'_>,
-    grid: &index::GridIndex,
+    grid: &index::TrackIndex,
     instances: Option<&InstanceGeometry<'_>>,
     layers: &[u32],
     limits: &ExtractLimits,
@@ -2712,7 +2821,6 @@ fn unit_schedule_bytes(units: usize, nodes: usize) -> u64 {
     (units as u64)
         .saturating_mul(32)
         .saturating_add((nodes as u64).saturating_mul(48))
-        .saturating_add(parallel::ARENA_SLACK_BYTES)
         .saturating_add(64 << 10)
 }
 
@@ -2792,7 +2900,7 @@ fn last_units(
     order: &[u32],
     built: &Built,
     shapes: &Shapes<'_>,
-    grid: &index::GridIndex,
+    grid: &index::TrackIndex,
     nodes: &NodeIds,
     net_index: &HashMap<u32, usize, BuildFx>,
 ) -> Result<Vec<u32>> {
@@ -2939,10 +3047,36 @@ pub fn extract_cpu_ref(input: &ExtractInput<'_>, limits: &ExtractLimits) -> Resu
     extract_with_queries(input, limits, Queries::Indexed(parallel::Bounds::default()))
 }
 
+/// Substrate fringe screened by a crossing, per unit of coupling added to
+/// each of the two layers. Layer indices are in the routed input. A negative
+/// fraction accounts for ground redistribution toward the respective layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossoverFringe {
+    pub lower_layer: u32,
+    pub upper_layer: u32,
+    pub lower_fraction: f64,
+    pub upper_fraction: f64,
+}
+
+/// Extract with additional field-calibrated crossover fringe terms.
+/// The calibration's lateral and overlap tables belong in `input.tech`.
+pub fn extract_cpu_calibrated(
+    input: &ExtractInput<'_>,
+    limits: &ExtractLimits,
+    fringe: &[CrossoverFringe],
+) -> Result<RcNetwork> {
+    extract_with_fringe(
+        input,
+        limits,
+        Queries::Indexed(parallel::Bounds::default()),
+        fringe,
+    )
+}
+
 /// Candidate-query implementation.
 #[derive(Clone, Copy)]
 enum Queries {
-    /// Per-layer grids and instance index, face queries on other layers,
+    /// Per-layer track intervals and instance index, face queries on other layers,
     /// shared x/y pair queries, parallel tiles within these bounds.
     Indexed(parallel::Bounds),
     /// Independent test oracle: coarse conductor bins, the full lateral
@@ -2956,8 +3090,39 @@ fn extract_with_queries(
     limits: &ExtractLimits,
     queries: Queries,
 ) -> Result<RcNetwork> {
+    extract_with_fringe(input, limits, queries, &[])
+}
+
+fn extract_with_fringe(
+    input: &ExtractInput<'_>,
+    limits: &ExtractLimits,
+    queries: Queries,
+    fringe: &[CrossoverFringe],
+) -> Result<RcNetwork> {
     let mut profile = PhaseProfile::new();
     preflight(input, limits)?;
+    if fringe.len() > 1024 {
+        return Err(budget("crossover calibration table size"));
+    }
+    let mut fringe_table = HashMap::with_hasher(BuildFx);
+    for &p in fringe {
+        let a = p.lower_layer;
+        let b = p.upper_layer;
+        let physical = |i| input.tech.layers.get(i as usize).and_then(Option::as_ref);
+        if a == b
+            || physical(a).is_none()
+            || physical(b).is_none()
+            || ![p.lower_fraction, p.upper_fraction]
+                .into_iter()
+                .all(|v| v.is_finite() && (-8.0..=8.0).contains(&v))
+            || fringe_table
+                .insert((a, b), [p.lower_fraction, p.upper_fraction])
+                .is_some()
+        {
+            return Err(invalid("invalid or duplicate crossover fringe pair"));
+        }
+        fringe_table.insert((b, a), [p.upper_fraction, p.lower_fraction]);
+    }
     let memory = memory_estimate(input, limits)?;
     let (mut built, mut stats) = build_trees(input, limits)?;
     profile.phase(0);
@@ -3049,58 +3214,35 @@ fn extract_with_queries(
     built.pieces.shrink_to_fit();
     shapes.shrink_to_fit();
     profile.phase(2);
-    // Grid cells: at least 2 um and the layer's lateral window, so a strip
-    // query spans few cells on every layer.
-    let min_cell = (2.0 * tech.dbu_per_um).ceil().max(1.0) as i64;
-    let base_cell: Vec<i64> = tech
-        .layers
-        .iter()
-        .map(|model| {
-            model.as_ref().map_or(min_cell, |m| {
-                let window = m
-                    .contexts
-                    .iter()
-                    .map(|c| c.rows[c.rows.len() - 1][0])
-                    .fold(0.0f64, f64::max);
-                ((window * tech.dbu_per_um).ceil() as i64).max(min_cell)
-            })
-        })
-        .collect();
-    // Virtual cell shapes on routing layers join the grid when it fits the
-    // entry cap and the configured index allowance (never the live-memory
-    // headroom, so the query path, and with it the work count, depends only
-    // on the input and the limits): strip and crossing queries then need no
-    // instance-index traversal.
-    let virtual_grid = match queries {
+    let index_virtual = match queries {
         Queries::Indexed(bounds) => bounds.virtual_grid,
         #[cfg(test)]
         Queries::Reference => true,
     };
     let routing_mask: Vec<bool> = tech.layers.iter().map(Option::is_some).collect();
-    let grid = match (virtual_grid && instances.is_some())
-        .then(|| {
-            index::GridIndex::build_virtual(
-                &shapes,
-                &routing_mask,
-                input.layers.len(),
-                &base_cell,
-                limits,
-                index_allowance(limits),
-                &mut stats.work,
-            )
+    let windows: Vec<i64> = tech
+        .layers
+        .iter()
+        .map(|m| {
+            m.as_ref().map_or(0, |m| {
+                let window = m
+                    .contexts
+                    .iter()
+                    .map(|c| c.rows[c.rows.len() - 1][0])
+                    .fold(0.0, f64::max);
+                (window * tech.dbu_per_um).ceil() as i64
+            })
         })
-        .flatten()
-    {
-        Some(grid) => grid,
-        None => index::GridIndex::build(
-            &shapes,
-            input.layers.len(),
-            &base_cell,
-            limits,
-            index_budget,
-            &mut stats.work,
-        )?,
-    };
+        .collect();
+    let grid = index::TrackIndex::build(
+        &shapes,
+        &windows,
+        input.layers,
+        (index_virtual && instances.is_some()).then_some(routing_mask.as_slice()),
+        limits,
+        index_budget,
+        &mut stats.work,
+    )?;
     profile.phase(3);
     // A grid larger than the index allowance holds part of the headroom: it
     // joins the working estimate. Transient parallel scratch (crossing
@@ -3237,6 +3379,7 @@ fn extract_with_queries(
             &net_index,
             &nodes,
         )?;
+        ctx.crossover_fringe = fringe_table;
         ctx.passive_shortcut = match queries {
             Queries::Indexed(bounds) => bounds.passive_shortcut,
             #[cfg(test)]
@@ -3296,6 +3439,24 @@ fn extract_with_queries(
         acc.finish(&mut grounds)?
     };
     stats.grounded_couplings += grounded;
+    if !fringe.is_empty() {
+        for net in &mut nets {
+            // Preserve the calibrated total when localized screening exceeds
+            // the stored ground on a single endpoint.
+            if net.ground.iter().any(|&pf| pf < 0.0) {
+                let total = net.ground.iter().sum::<f64>().max(0.0);
+                let positive = net.ground.iter().map(|&pf| pf.max(0.0)).sum::<f64>();
+                let scale = if positive > 0.0 {
+                    total / positive
+                } else {
+                    0.0
+                };
+                for pf in &mut net.ground {
+                    *pf = pf.max(0.0) * scale;
+                }
+            }
+        }
+    }
     let mut couplings = Vec::with_capacity(kept.len());
     for (key, pf) in kept {
         let ((la, na), (lb, nb)) = (nodes.decode((key >> 32) as u32), nodes.decode(key as u32));
@@ -3591,24 +3752,48 @@ mod tests {
     }
 
     #[test]
-    fn spatial_header_bound_covers_negative_bins_and_saturates_extreme_extents() {
-        let r = Rect {
-            lx: -11,
-            ly: -20,
-            ux: 11,
-            uy: 20,
+    fn track_memory_admission_is_independent_of_die_extent() {
+        let l = layers();
+        let tech = tech(true);
+        let limits = ExtractLimits::default();
+        let estimate = |x| {
+            let r = routes(
+                vec![
+                    Wire {
+                        net: 0,
+                        layer: 0,
+                        start: [0, 0],
+                        end: [1000, 0],
+                    },
+                    Wire {
+                        net: 1,
+                        layer: 0,
+                        start: [x, 0],
+                        end: [x + 1000, 0],
+                    },
+                ],
+                vec![],
+                vec![],
+                vec![0, 1],
+            );
+            memory_estimate(
+                &ExtractInput {
+                    layers: &l,
+                    vias: &[],
+                    routes: &r,
+                    nets: None,
+                    terminals: &[],
+                    passive: &[],
+                    instances: None,
+                    held_bytes: 0,
+                    tech: &tech,
+                },
+                &limits,
+            )
+            .unwrap()
+            .working_bytes
         };
-        assert_eq!(bin_count(&[Some(r)], 10, 1000), 20);
-        assert_eq!(bin_count(&[Some(r), Some(r)], 10, 1000), 40);
-        assert_eq!(bin_count(&[Some(r), Some(r)], 10, 25), 25);
-        let huge = Rect {
-            lx: i64::MIN,
-            ly: i64::MIN,
-            ux: i64::MAX,
-            uy: i64::MAX,
-        };
-        assert_eq!(bin_count(&[Some(huge)], 1, 17), 17);
-        assert_eq!(bin_count(&[None], 1, 17), 0);
+        assert_eq!(estimate(2000), estimate(20_000_000_000));
     }
 
     #[test]
@@ -5741,10 +5926,8 @@ mod tests {
     }
 
     #[test]
-    fn retained_grid_coarsens_to_fit_the_entry_cap() {
-        // Small squares and a long rail make base-cell entries exceed the
-        // shape count; a cap between them coarsens the cells instead of
-        // failing, and only a cap below the shape count fails.
+    fn track_index_stores_each_retained_shape_once() {
+        // Both long rails and point-like conductors cost one index entry.
         let mut wires = straight(0, 0, 10);
         wires.extend(straight(1, 600, 10));
         let r = routes(
@@ -5808,11 +5991,9 @@ mod tests {
             max_bin_entries: shapes,
             ..limits.clone()
         };
-        let mut coarse = serial(&input, &capped).unwrap();
-        // Rejected cell sizes are charged: the cells did change.
-        assert!(coarse.stats.work > base.stats.work);
-        coarse.stats.work = base.stats.work;
-        assert_network_exact(&base, &coarse);
+        let capped_network = serial(&input, &capped).unwrap();
+        assert_eq!(base.stats.work, capped_network.stats.work);
+        assert_network_exact(&base, &capped_network);
         check_parallel(&input, &capped, &serial(&input, &capped).unwrap());
         let err = serial(
             &input,
@@ -5822,7 +6003,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("spatial-bin entries"), "{err}");
+        assert!(err.to_string().contains("track index entries"), "{err}");
     }
 
     #[test]
