@@ -155,8 +155,28 @@ pub(crate) fn extract_with_mos_cache(
             let guard_index = index(&layout.cap_guards);
             let mut raw_mos: Vec<RawMos> = Vec::with_capacity(layout.gate_rects.len());
             let mut hits = Vec::new();
-            let mut left_right = Vec::new();
-            let mut bottom_top = Vec::new();
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            let mut bottom = Vec::new();
+            let mut top = Vec::new();
+            let merged_span = |spans: &mut Vec<(i64, i64)>| -> i64 {
+                if spans.is_empty() {
+                    return 0;
+                }
+                spans.sort_unstable();
+                let mut total = 0i64;
+                let mut cur = spans[0];
+                for &(lo, hi) in &spans[1..] {
+                    if lo <= cur.1 {
+                        cur.1 = cur.1.max(hi);
+                    } else {
+                        total += cur.1 - cur.0;
+                        cur = (lo, hi);
+                    }
+                }
+                total + (cur.1 - cur.0)
+            };
+            let mut span_buf = Vec::new();
 
             for &gate in &layout.gate_rects {
                 if !gate.has_area()
@@ -199,22 +219,62 @@ pub(crate) fn extract_with_mos_cache(
                 let (sd1_shape, sd2_shape, w_um, l_um) = if let Some(seed) = cached {
                     (hits[0], hits[1], seed.w_um, seed.l_um)
                 } else {
-                    left_right.clear();
-                    bottom_top.clear();
+                    left.clear();
+                    right.clear();
+                    bottom.clear();
+                    top.clear();
                     for &did in &hits {
                         let dr = layout.shapes[did as usize].rect;
-                        let y_ov = dr.uy.min(gate.uy) - dr.ly.max(gate.ly);
-                        let x_ov = dr.ux.min(gate.ux) - dr.lx.max(gate.lx);
-                        if y_ov > 0 && (dr.ux == gate.lx || dr.lx == gate.ux) {
-                            left_right.push((did, y_ov));
-                        } else if x_ov > 0 && (dr.uy == gate.ly || dr.ly == gate.uy) {
-                            bottom_top.push((did, x_ov));
+                        let y_lo = dr.ly.max(gate.ly);
+                        let y_hi = dr.uy.min(gate.uy);
+                        let x_lo = dr.lx.max(gate.lx);
+                        let x_hi = dr.ux.min(gate.ux);
+                        if y_hi > y_lo && dr.ux == gate.lx {
+                            left.push((did, y_lo, y_hi));
+                        } else if y_hi > y_lo && dr.lx == gate.ux {
+                            right.push((did, y_lo, y_hi));
+                        } else if x_hi > x_lo && dr.uy == gate.ly {
+                            bottom.push((did, x_lo, x_hi));
+                        } else if x_hi > x_lo && dr.ly == gate.uy {
+                            top.push((did, x_lo, x_hi));
                         }
                     }
-                    let (a, b, w, l) = if let [(a, aw), (b, bw), ..] = left_right.as_slice() {
-                        (*a, *b, *aw.min(bw), gate.width())
-                    } else if let [(a, aw), (b, bw), ..] = bottom_top.as_slice() {
-                        (*a, *b, *aw.min(bw), gate.height())
+                    let (a, b, w, l) = if !left.is_empty() && !right.is_empty() {
+                        let a = left
+                            .iter()
+                            .copied()
+                            .max_by_key(|&(_, lo, hi)| hi - lo)
+                            .map_or(0, |(id, _, _)| id);
+                        let b = right
+                            .iter()
+                            .copied()
+                            .max_by_key(|&(_, lo, hi)| hi - lo)
+                            .map_or(0, |(id, _, _)| id);
+                        span_buf.clear();
+                        span_buf.extend(left.iter().map(|&(_, lo, hi)| (lo, hi)));
+                        let lw = merged_span(&mut span_buf);
+                        span_buf.clear();
+                        span_buf.extend(right.iter().map(|&(_, lo, hi)| (lo, hi)));
+                        let rw = merged_span(&mut span_buf);
+                        (a, b, lw.min(rw), gate.width())
+                    } else if !bottom.is_empty() && !top.is_empty() {
+                        let a = bottom
+                            .iter()
+                            .copied()
+                            .max_by_key(|&(_, lo, hi)| hi - lo)
+                            .map_or(0, |(id, _, _)| id);
+                        let b = top
+                            .iter()
+                            .copied()
+                            .max_by_key(|&(_, lo, hi)| hi - lo)
+                            .map_or(0, |(id, _, _)| id);
+                        span_buf.clear();
+                        span_buf.extend(bottom.iter().map(|&(_, lo, hi)| (lo, hi)));
+                        let bw = merged_span(&mut span_buf);
+                        span_buf.clear();
+                        span_buf.extend(top.iter().map(|&(_, lo, hi)| (lo, hi)));
+                        let tw = merged_span(&mut span_buf);
+                        (a, b, bw.min(tw), gate.height())
                     } else {
                         continue;
                     };
