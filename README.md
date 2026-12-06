@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <strong>Clean-room, 100% pure-Rust 2.5D &amp; 3D parasitic extraction engine and electrostatic field solver suite.</strong><br>
-  18–229× faster than Magic &amp; KPEX · Native 3D FD Laplace &amp; 3D BEM · 2D FVM sheet resistance · TICER + Y(jω) verification · Zero C/C++ FFI<br><br>
-  <a href="https://lab-emi.github.io/RustRCX/">Documentation</a> ·
-  <a href="https://lab-emi.github.io/RustEDA/modules/rustrcx/">RustEDA Docs</a> ·
+  <strong>Clean-room, 100% pure-Rust 2.5D &amp; 3D parasitic extraction engine and electrostatic field solver suite (OpenRCX / Magic / KPEX alternative).</strong><br>
+  18–229× faster stdcells · 41.2 ms 53k-wire DEF (4T) · 0.388 s hier. 30.8k-FET SRAM · Native 3D FD &amp; 3D BEM · 2D FVM &amp; TICER · Zero C/C++ FFI<br><br>
+  <a href="https://lab-emi.github.io/RustEDA/modules/rustrcx/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/cli.md">CLI Guide</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
 
@@ -22,11 +22,12 @@
 
 Legacy open-source parasitic extraction flows chain fragile Tcl/Python wrappers around Magic, KLayout LVS, and external C++ FasterCap binaries—taking seconds per standard cell, hundreds of megabytes of RAM, and timing out on multi-ten-thousand-transistor SRAM macros while shipping nominal-only tables. **RustRCX** rebuilds the entire extraction stack from scratch in **100% pure Rust** (`#![deny(unsafe_code)]`, zero external runtime binaries) around exact integer-DBU geometry, parallel 2.5D/2D-FVM physics, and native 3D electrostatic field solvers:
 
-- **18–229× Faster & 6–67× Less RAM than Magic 8.3.703 & KPEX 0.10.0**: Extracts real foundry standard cells across `IHP SG13G2`, `SKY130A`, and `GF180MCU D` in **6–19 ms** (`5–15 MiB` peak RSS vs `248–979 ms` in Magic and `1,482–2,687 ms / 385–409 MiB` in KPEX). Extracts a full flattened **30,764-MOSFET, 209,472-shape dual-port SRAM macro** (`RM_IHPSG13_2P_64x22_c2`) with 314,664 distributed FVM resistors in **7.61 s** (vs **44.58 s** C-only hierarchical in Magic and **> 90 s timeout** in KPEX).
+- **18–229× Faster & 6–67× Less RAM than Magic 8.3.703 & KPEX 0.10.0**: Extracts real foundry standard cells across `IHP SG13G2`, `SKY130A`, and `GF180MCU D` in **6–19 ms** (`5–15 MiB` peak RSS vs `248–979 ms` in Magic and `1,482–2,687 ms / 385–409 MiB` in KPEX). Extracts a full **30,764-MOSFET dual-port SRAM macro** (`RM_IHPSG13_2P_64x22_c2`) in **0.388 s** hierarchically at 4T (`118.5 MiB` RSS) or **7.61 s** flattened with 314,664 distributed FVM resistors (vs **44.58 s** in Magic and **> 90 s timeout** in KPEX).
+- **41.2 ms Track-Sweepline DEF Extraction & 3D-FD Calibration**: Extracts a **53,000-wire routed DEF** in **41.22 ms @ 4T** (`85.5 MiB` RSS, bit-exact SHA-256 across `1T / 2T / 4T`) with 3D-FD-calibrated capacitance tables (`≤ 1.43%` max total cap error across strict `min`/`nom`/`max` 48-net suites).
 - **Native 3D Field Solvers Built In (Zero External FasterCap)**: Includes a parallel **3D Layered-Dielectric Finite-Volume Laplace solver (`3d-fd`)** achieving `< 1e-6` analytical accuracy and `7.96e-8 fF` Maxwell symmetry, plus a **3D Boundary Element Method solver (`3d-bem`)** with Hess-Smith analytical rectangular panel integrals and method of images (`13–20 ms` on standard cells—**14–74× faster than Magic/KPEX 2.5D**).
-- **Exact Device Physics & Arbitrary-Polygon 2D FVM Sheet Resistance**: Splits `diff \ poly` before connectivity, recognizes LV/HV NMOS/PMOS (exact `W/L/AS/AD/PS/PD` matching Magic/KPEX), MIM capacitors, and poly resistors while eliminating intrinsic gate-oxide (`Cox`/`CGSO`/`CGDO`) and MIM plate double-counting. Solves $\nabla \cdot (\sigma \nabla V) = 0$ via Schur complement with exact L/T/U corner rounding (`~0.559 sq`) and parallel multi-cut via array clustering.
+- **Exact Device Physics & Arbitrary-Polygon 2D FVM Sheet Resistance**: Splits `diff \ poly` before connectivity (including stepped-diffusion opposite gate sides), recognizes LV/HV NMOS/PMOS, BJT/HBT, varactors, antenna/ESD diodes, MIM capacitors, and poly resistors while eliminating intrinsic gate-oxide (`Cox`/`CGSO`/`CGDO`) and MIM plate double-counting. Solves $\nabla \cdot (\sigma \nabla V) = 0$ via Schur complement with exact L/T/U corner rounding (`~0.559 sq`) and parallel multi-cut via array clustering.
 - **$O(N)$ TICER RC Reduction & Multi-Frequency $Y(j\omega)$ Verification**: Degree-guarded Sheehan TICER reduction conserves DC conductance and total capacitance while verifying complex port admittance error $\le 1\%$ across `1 MHz–10 GHz`.
-- **Three Open PDKs × Three Corners & Shared Across `RustEDA`**: Built-in `min`/`nom`/`max` foundry stacks for **SKY130A**, **IHP SG13G2**, and **GF180MCU D** plus live Magic `.tech`, OpenRCX `.rules`, and Tech LEF overlays. Powers both **`RustROAD`** (zero-copy post-route 2.5D strip RC + streamed IEEE 1481 SPEF) and **`RustLayout`** (`rustlayout pex` CLI + interactive `Parasitics` dock panel with click-to-zoom hotspot highlighting across `.gds`, `.gds.gz`, `.oas`, and `.rlay`).
+- **Three Open PDKs × Three Corners & Shared Across `RustEDA`**: Built-in `min`/`nom`/`max` foundry stacks for **SKY130A**, **IHP SG13G2**, and **GF180MCU D** plus live Magic `.tech`, OpenRCX `.rules`, and Tech LEF overlays. Powers **`RustROAD`** (post-route SPEF), **`RustLVS`** (in-process hierarchical GDS device extraction), **`RustSRAM`** (native characterization extraction), and **`RustLayout`** (`rustlayout pex` CLI + interactive `Parasitics` dock panel).
 
 ---
 

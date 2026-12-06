@@ -1,4 +1,6 @@
 ---
+title: RustRCX — Pure-Rust 2.5D/3D Parasitic Extraction & Field Solvers
+description: Clean-room pure-Rust parasitic RC extraction engine (OpenRCX, Magic, and KPEX alternative) with 41 ms 53k-wire DEF extraction, 0.388 s hierarchical 30.8k-FET SRAM extraction, native 3D FD/BEM solvers, 2D FVM, and TICER.
 hide:
   - toc
 ---
@@ -9,7 +11,7 @@ hide:
 
 # Foundry-grade RC extraction &amp; 3D field solving, at native speed.
 
-<p class="eda-lead">Zero-dependency GDSII/OASIS parasitic extraction, 2D FVM sheet resistance, native 3D layered-dielectric Laplace &amp; BEM field solvers, TICER reduction, and multi-corner open PDK stacks — shared by RustROAD and RustLayout.</p>
+<p class="eda-lead">Zero-dependency DEF/GDSII/OASIS parasitic extraction, hierarchical device recognition, 2D FVM sheet resistance, native 3D layered-dielectric Laplace &amp; BEM field solvers, TICER reduction, and multi-corner open PDK stacks — shared by RustROAD, RustLVS, RustSRAM, and RustLayout.</p>
 
 [CLI & Integration](cli.md){ .md-button .md-button--primary }
 [Benchmarks vs Magic &amp; KPEX](benchmarks.md){ .md-button }
@@ -19,19 +21,19 @@ hide:
 <div class="eda-metrics">
   <div>
     <strong>18–229×</strong>
-    <span>Faster standard-cell extraction vs Magic 8.3.703 &amp; KPEX 0.10.0 (6–19 ms)</span>
+    <span>Faster standard-cell extraction vs Magic 8.3.703 &amp; KPEX 0.10.0 (6–19 ms · 5–15 MiB)</span>
   </div>
   <div>
-    <strong>6–67×</strong>
-    <span>Lower peak memory on real foundry silicon cells (5–15 MiB RSS)</span>
+    <strong>41.2 ms</strong>
+    <span>53k-wire routed DEF track-sweepline extraction at 4T (85.5 MiB RSS · bit-exact 1/2/4T)</span>
   </div>
   <div>
-    <strong>7.61 s</strong>
-    <span>Full 30,764-MOSFET SRAM macro flattened with 314.7k FVM resistors (KPEX &gt; 90 s timeout)</span>
+    <strong>0.388 s</strong>
+    <span>Hierarchical 30,764-MOSFET IHP SRAM extraction at 4T (118.5 MiB · 7.61 s flat FVM)</span>
   </div>
   <div>
-    <strong>&lt; 10⁻⁷ fF</strong>
-    <span>Native 3D layered-dielectric FD Maxwell symmetry · 13–20 ms 3D BEM</span>
+    <strong>≤ 1.43%</strong>
+    <span>3D-FD calibrated max total cap error across min/nom/max · &lt; 10⁻⁷ fF Maxwell symmetry</span>
   </div>
 </div>
 
