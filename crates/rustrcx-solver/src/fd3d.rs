@@ -437,7 +437,7 @@ pub fn solve_cap_matrix_3d_fd_with_device(
     }
 
     let stride_z = nx * ny;
-    let decision = select_device(
+    let mut decision = select_device(
         config.device,
         &WorkloadProfile::fd3d_solve(
             total_nodes,
@@ -449,7 +449,7 @@ pub fn solve_cap_matrix_3d_fd_with_device(
     )?;
 
     // 4. Solve one Laplace problem per net: set net `src` to 1V, all others & ground to 0V.
-    let columns: Vec<(Vec<f64>, usize)> = if decision.uses_gpu() {
+    let gpu_attempt: Option<Vec<(Vec<f64>, usize)>> = if decision.uses_gpu() {
         let mut is_free = vec![0u8; total_nodes];
         let mut diag_dense = vec![0.0f64; total_nodes];
         for id in 0..total_nodes {
@@ -486,7 +486,9 @@ pub fn solve_cap_matrix_3d_fd_with_device(
             .filter(|&src| !cond_nodes_by_net[src].is_empty())
             .collect();
         let mut out_cols = vec![(vec![0.0; net_count], 0usize); net_count];
-        if !active_nets.is_empty() {
+        if active_nets.is_empty() {
+            Some(out_cols)
+        } else {
             let rhs_list: Vec<Vec<f64>> = active_nets
                 .par_iter()
                 .map(|&src| {
@@ -529,38 +531,51 @@ pub fn solve_cap_matrix_3d_fd_with_device(
                 diag: &diag_dense,
                 is_free: &is_free,
             };
-            let gpu_res =
-                fd3d_multi_rhs_pcg(&grid, &rhs_list, config.tolerance, config.max_iters, true)?;
+            match fd3d_multi_rhs_pcg(&grid, &rhs_list, config.tolerance, config.max_iters, true) {
+                Ok(gpu_res) => {
+                    let active_cols: Vec<(usize, Vec<f64>)> = active_nets
+                        .par_iter()
+                        .enumerate()
+                        .map(|(rhs_idx, &src)| {
+                            let sol = &gpu_res.solutions
+                                [rhs_idx * total_nodes..(rhs_idx + 1) * total_nodes];
+                            let mut phi = sol.to_vec();
+                            for &cid in &cond_nodes_by_net[src] {
+                                phi[cid] = 1.0;
+                            }
+                            let col = integrate_maxwell_column(
+                                nx,
+                                ny,
+                                nz,
+                                &node_kind,
+                                &cond_nodes_by_net,
+                                &wx,
+                                &wy,
+                                &wz,
+                                &phi,
+                            );
+                            (src, col)
+                        })
+                        .collect();
 
-            let active_cols: Vec<(usize, Vec<f64>)> = active_nets
-                .par_iter()
-                .enumerate()
-                .map(|(rhs_idx, &src)| {
-                    let sol =
-                        &gpu_res.solutions[rhs_idx * total_nodes..(rhs_idx + 1) * total_nodes];
-                    let mut phi = sol.to_vec();
-                    for &cid in &cond_nodes_by_net[src] {
-                        phi[cid] = 1.0;
+                    for (src, col) in active_cols {
+                        out_cols[src] = (col, gpu_res.total_iters);
                     }
-                    let col = integrate_maxwell_column(
-                        nx,
-                        ny,
-                        nz,
-                        &node_kind,
-                        &cond_nodes_by_net,
-                        &wx,
-                        &wy,
-                        &wz,
-                        &phi,
-                    );
-                    (src, col)
-                })
-                .collect();
-
-            for (src, col) in active_cols {
-                out_cols[src] = (col, gpu_res.total_iters);
+                    Some(out_cols)
+                }
+                Err(_) if config.device.allows_cpu_fallback() => {
+                    decision.selected = rusteda_compute::BackendKind::Cpu;
+                    decision.reason = "gpu_runtime_fallback_to_cpu".into();
+                    None
+                }
+                Err(err) => return Err(err),
             }
         }
+    } else {
+        None
+    };
+
+    let columns: Vec<(Vec<f64>, usize)> = if let Some(out_cols) = gpu_attempt {
         out_cols
     } else {
         // Build free-node index map and Jacobi diagonal for compact CPU PCG.

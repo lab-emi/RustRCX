@@ -312,7 +312,8 @@ pub fn solve_cap_matrix_3d_bem_with_device(
 
     // Solve P q = rhs for each net excitation using batched GPU GMRES + f64 defect correction
     // when GPU is selected, or parallel CPU GMRES otherwise.
-    let cols: Vec<(Vec<f64>, usize)> = if decision.uses_gpu() {
+    let mut decision = decision;
+    let gpu_cols: Option<Vec<(Vec<f64>, usize)>> = if decision.uses_gpu() {
         let mut p_flat = Vec::with_capacity(n * n);
         for row in &p_rows {
             p_flat.extend_from_slice(row);
@@ -334,23 +335,40 @@ pub fn solve_cap_matrix_3d_bem_with_device(
             }
         }
         let mut out_cols = vec![(vec![0.0; net_count], 0usize); net_count];
-        if !active_nets.is_empty() {
-            let (q_all, iters_all) = solve_gmres_batched_gpu(
+        if active_nets.is_empty() {
+            Some(out_cols)
+        } else {
+            match solve_gmres_batched_gpu(
                 &p_flat,
                 n,
                 &inv_diag,
                 &b_all,
                 config.tolerance,
                 config.max_iters,
-            )?;
-            for ((&src, q), iters) in active_nets.iter().zip(&q_all).zip(iters_all) {
-                let mut col = vec![0.0f64; net_count];
-                for (i, pan) in panels.iter().enumerate() {
-                    col[pan.net] += q[i] * 1e-3; // aF -> fF
+            ) {
+                Ok((q_all, iters_all)) => {
+                    for ((&src, q), iters) in active_nets.iter().zip(&q_all).zip(iters_all) {
+                        let mut col = vec![0.0f64; net_count];
+                        for (i, pan) in panels.iter().enumerate() {
+                            col[pan.net] += q[i] * 1e-3; // aF -> fF
+                        }
+                        out_cols[src] = (col, iters);
+                    }
+                    Some(out_cols)
                 }
-                out_cols[src] = (col, iters);
+                Err(_) if config.device.allows_cpu_fallback() => {
+                    decision.selected = rusteda_compute::BackendKind::Cpu;
+                    decision.reason = "gpu_runtime_fallback_to_cpu".into();
+                    None
+                }
+                Err(err) => return Err(err),
             }
         }
+    } else {
+        None
+    };
+
+    let cols: Vec<(Vec<f64>, usize)> = if let Some(out_cols) = gpu_cols {
         out_cols
     } else {
         (0..net_count)
