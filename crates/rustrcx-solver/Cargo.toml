@@ -12,6 +12,7 @@ rustrcx-core.workspace = true
 rustrcx-profile.workspace = true
 rustrcx-formats.workspace = true
 rustrcx-gds.workspace = true
+rusteda-compute.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

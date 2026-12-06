@@ -9,7 +9,11 @@
 //!   `|C[i][j] - C[j][i]| ~ solver tolerance`).
 //! - Multi-threaded across nets and slices via `rayon`, 100% safe Rust.
 
+use crate::device_serde;
 use rayon::prelude::*;
+use rusteda_compute::ComputeError;
+use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
+use rusteda_compute::linalg::{Fd3dGrid, fd3d_multi_rhs_pcg};
 use rustrcx_profile::DielectricLayer;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +51,9 @@ pub struct Fd3dConfig {
     pub max_iters: usize,
     /// If true, outer side/top domain walls are grounded Dirichlet; if false, zero-flux Neumann.
     pub grounded_outer_walls: bool,
+    /// Compute accelerator choice (`cpu`, `gpu`, `auto`, `metal`, `cuda`).
+    #[serde(default, with = "device_serde")]
+    pub device: DeviceChoice,
 }
 
 impl Default for Fd3dConfig {
@@ -60,6 +67,7 @@ impl Default for Fd3dConfig {
             tolerance: 1e-7,
             max_iters: 2500,
             grounded_outer_walls: false,
+            device: DeviceChoice::Cpu,
         }
     }
 }
@@ -188,6 +196,9 @@ fn eps_r_at(dielectrics: &[DielectricLayer], z: f64) -> f64 {
 
 /// Solve the full 3D Maxwell capacitance matrix for `boxes` over grounded substrate `z = 0`
 /// embedded in layered `dielectrics`.
+///
+/// If an explicitly requested GPU backend is unavailable at runtime, falls back to the CPU
+/// solver; use [`solve_cap_matrix_3d_fd_with_device`] to receive backend errors and telemetry.
 #[must_use]
 pub fn solve_cap_matrix_3d_fd(
     net_count: usize,
@@ -195,15 +206,51 @@ pub fn solve_cap_matrix_3d_fd(
     dielectrics: &[DielectricLayer],
     config: &Fd3dConfig,
 ) -> CapMatrix3d {
+    match solve_cap_matrix_3d_fd_with_device(net_count, boxes, dielectrics, config) {
+        Ok((mat, _)) => mat,
+        Err(_) => {
+            let mut cpu_cfg = config.clone();
+            cpu_cfg.device = DeviceChoice::Cpu;
+            solve_cap_matrix_3d_fd_with_device(net_count, boxes, dielectrics, &cpu_cfg)
+                .expect("CPU FD3D solver is always available")
+                .0
+        }
+    }
+}
+
+/// Solve the full 3D Maxwell capacitance matrix and return the resolved accelerator decision.
+///
+/// # Errors
+/// Returns [`ComputeError`] when an explicitly requested GPU backend is not compiled or fails.
+pub fn solve_cap_matrix_3d_fd_with_device(
+    net_count: usize,
+    boxes: &[ConductorBox3d],
+    dielectrics: &[DielectricLayer],
+    config: &Fd3dConfig,
+) -> Result<(CapMatrix3d, DeviceDecision), ComputeError> {
+    let threads = rayon::current_num_threads();
     if net_count == 0 || boxes.is_empty() {
-        return CapMatrix3d {
-            net_count,
-            ground_ff: vec![0.0; net_count],
-            coupling_ff: vec![vec![0.0; net_count]; net_count],
-            grid_dims: [0, 0, 0],
-            max_asymmetry_ff: 0.0,
-            avg_iters: 0.0,
-        };
+        let decision = select_device(
+            config.device,
+            &WorkloadProfile::fd3d_solve(
+                0,
+                net_count,
+                config.max_iters,
+                threads,
+                cfg!(target_os = "macos"),
+            ),
+        )?;
+        return Ok((
+            CapMatrix3d {
+                net_count,
+                ground_ff: vec![0.0; net_count],
+                coupling_ff: vec![vec![0.0; net_count]; net_count],
+                grid_dims: [0, 0, 0],
+                max_asymmetry_ff: 0.0,
+                avg_iters: 0.0,
+            },
+            decision,
+        ));
     }
 
     // 1. Collect exact conductor face planes and dielectric interface planes.
@@ -381,45 +428,6 @@ pub fn solve_cap_matrix_3d_fd(
         }
     }
 
-    // Build free-node index map and Jacobi diagonal.
-    let mut free_map = vec![usize::MAX; total_nodes];
-    let mut free_nodes = Vec::with_capacity(total_nodes);
-    for id in 0..total_nodes {
-        if node_kind[id] == FREE {
-            free_map[id] = free_nodes.len();
-            free_nodes.push(id);
-        }
-    }
-    let n_free = free_nodes.len();
-
-    let mut diag = vec![0.0f64; n_free];
-    for (fi, &id) in free_nodes.iter().enumerate() {
-        let iz = id / (nx * ny);
-        let rem = id % (nx * ny);
-        let iy = rem / nx;
-        let ix = rem % nx;
-        let mut d = 0.0;
-        if ix > 0 {
-            d += wx[id - 1];
-        }
-        if ix + 1 < nx {
-            d += wx[id];
-        }
-        if iy > 0 {
-            d += wy[id - nx];
-        }
-        if iy + 1 < ny {
-            d += wy[id];
-        }
-        if iz > 0 {
-            d += wz[id - nx * ny];
-        }
-        if iz + 1 < nz {
-            d += wz[id];
-        }
-        diag[fi] = d;
-    }
-
     // Track conductor nodes per net for fast flux integration.
     let mut cond_nodes_by_net: Vec<Vec<usize>> = vec![Vec::new(); net_count];
     for (id, &k) in node_kind.iter().enumerate() {
@@ -428,102 +436,247 @@ pub fn solve_cap_matrix_3d_fd(
         }
     }
 
-    // 4. Solve one Laplace problem per net IN PARALLEL: set net `src` to 1V, all others & ground to 0V.
     let stride_z = nx * ny;
-    let columns: Vec<(Vec<f64>, usize)> = (0..net_count)
-        .into_par_iter()
-        .map(|src| {
-            if cond_nodes_by_net[src].is_empty() {
-                return (vec![0.0; net_count], 0);
-            }
-            // Assemble RHS for free nodes adjacent to `src` (phi_src = 1.0).
-            let mut rhs = vec![0.0f64; n_free];
-            for &cid in &cond_nodes_by_net[src] {
-                let iz = cid / stride_z;
-                let rem = cid % stride_z;
+    let decision = select_device(
+        config.device,
+        &WorkloadProfile::fd3d_solve(
+            total_nodes,
+            net_count,
+            config.max_iters,
+            threads,
+            cfg!(target_os = "macos"),
+        ),
+    )?;
+
+    // 4. Solve one Laplace problem per net: set net `src` to 1V, all others & ground to 0V.
+    let columns: Vec<(Vec<f64>, usize)> = if decision.uses_gpu() {
+        let mut is_free = vec![0u8; total_nodes];
+        let mut diag_dense = vec![0.0f64; total_nodes];
+        for id in 0..total_nodes {
+            if node_kind[id] == FREE {
+                is_free[id] = 1;
+                let iz = id / stride_z;
+                let rem = id % stride_z;
                 let iy = rem / nx;
                 let ix = rem % nx;
-                if ix > 0 && free_map[cid - 1] != usize::MAX {
-                    rhs[free_map[cid - 1]] += wx[cid - 1];
+                let mut d = 0.0;
+                if ix > 0 {
+                    d += wx[id - 1];
                 }
-                if ix + 1 < nx && free_map[cid + 1] != usize::MAX {
-                    rhs[free_map[cid + 1]] += wx[cid];
+                if ix + 1 < nx {
+                    d += wx[id];
                 }
-                if iy > 0 && free_map[cid - nx] != usize::MAX {
-                    rhs[free_map[cid - nx]] += wy[cid - nx];
+                if iy > 0 {
+                    d += wy[id - nx];
                 }
-                if iy + 1 < ny && free_map[cid + nx] != usize::MAX {
-                    rhs[free_map[cid + nx]] += wy[cid];
+                if iy + 1 < ny {
+                    d += wy[id];
                 }
-                if iz > 0 && free_map[cid - stride_z] != usize::MAX {
-                    rhs[free_map[cid - stride_z]] += wz[cid - stride_z];
+                if iz > 0 {
+                    d += wz[id - stride_z];
                 }
-                if iz + 1 < nz && free_map[cid + stride_z] != usize::MAX {
-                    rhs[free_map[cid + stride_z]] += wz[cid];
+                if iz + 1 < nz {
+                    d += wz[id];
                 }
+                diag_dense[id] = d;
             }
+        }
 
-            // Jacobi-preconditioned Conjugate Gradient on the 3D free-node stencil.
-            let mut x = vec![0.0f64; n_free];
-            let iters = solve_stencil_pcg(
+        let active_nets: Vec<usize> = (0..net_count)
+            .filter(|&src| !cond_nodes_by_net[src].is_empty())
+            .collect();
+        let mut out_cols = vec![(vec![0.0; net_count], 0usize); net_count];
+        if !active_nets.is_empty() {
+            let rhs_list: Vec<Vec<f64>> = active_nets
+                .par_iter()
+                .map(|&src| {
+                    let mut rhs = vec![0.0f64; total_nodes];
+                    for &cid in &cond_nodes_by_net[src] {
+                        let iz = cid / stride_z;
+                        let rem = cid % stride_z;
+                        let iy = rem / nx;
+                        let ix = rem % nx;
+                        if ix > 0 && is_free[cid - 1] != 0 {
+                            rhs[cid - 1] += wx[cid - 1];
+                        }
+                        if ix + 1 < nx && is_free[cid + 1] != 0 {
+                            rhs[cid + 1] += wx[cid];
+                        }
+                        if iy > 0 && is_free[cid - nx] != 0 {
+                            rhs[cid - nx] += wy[cid - nx];
+                        }
+                        if iy + 1 < ny && is_free[cid + nx] != 0 {
+                            rhs[cid + nx] += wy[cid];
+                        }
+                        if iz > 0 && is_free[cid - stride_z] != 0 {
+                            rhs[cid - stride_z] += wz[cid - stride_z];
+                        }
+                        if iz + 1 < nz && is_free[cid + stride_z] != 0 {
+                            rhs[cid + stride_z] += wz[cid];
+                        }
+                    }
+                    rhs
+                })
+                .collect();
+
+            let grid = Fd3dGrid {
                 nx,
                 ny,
                 nz,
-                &free_nodes,
-                &free_map,
-                &diag,
-                &wx,
-                &wy,
-                &wz,
-                &rhs,
-                &mut x,
-                config.tolerance,
-                config.max_iters,
-            );
+                wx: &wx,
+                wy: &wy,
+                wz: &wz,
+                diag: &diag_dense,
+                is_free: &is_free,
+            };
+            let gpu_res =
+                fd3d_multi_rhs_pcg(&grid, &rhs_list, config.tolerance, config.max_iters, true)?;
 
-            // Reconstruct full potential field `phi` on all grid nodes and integrate exact flux.
-            let mut phi = vec![0.0f64; total_nodes];
-            for (fi, &id) in free_nodes.iter().enumerate() {
-                phi[id] = x[fi];
-            }
-            for &cid in &cond_nodes_by_net[src] {
-                phi[cid] = 1.0;
-            }
+            let active_cols: Vec<(usize, Vec<f64>)> = active_nets
+                .par_iter()
+                .enumerate()
+                .map(|(rhs_idx, &src)| {
+                    let sol =
+                        &gpu_res.solutions[rhs_idx * total_nodes..(rhs_idx + 1) * total_nodes];
+                    let mut phi = sol.to_vec();
+                    for &cid in &cond_nodes_by_net[src] {
+                        phi[cid] = 1.0;
+                    }
+                    let col = integrate_maxwell_column(
+                        nx,
+                        ny,
+                        nz,
+                        &node_kind,
+                        &cond_nodes_by_net,
+                        &wx,
+                        &wy,
+                        &wz,
+                        &phi,
+                    );
+                    (src, col)
+                })
+                .collect();
 
-            // Maxwell column `C[j][src] = Q_j` (aF -> convert to fF with * 1e-3).
-            let mut col = vec![0.0f64; net_count];
-            for target in 0..net_count {
-                let mut q_af = 0.0f64;
-                for &cid in &cond_nodes_by_net[target] {
-                    let v0 = phi[cid];
+            for (src, col) in active_cols {
+                out_cols[src] = (col, gpu_res.total_iters);
+            }
+        }
+        out_cols
+    } else {
+        // Build free-node index map and Jacobi diagonal for compact CPU PCG.
+        let mut free_map = vec![usize::MAX; total_nodes];
+        let mut free_nodes = Vec::with_capacity(total_nodes);
+        for id in 0..total_nodes {
+            if node_kind[id] == FREE {
+                free_map[id] = free_nodes.len();
+                free_nodes.push(id);
+            }
+        }
+        let n_free = free_nodes.len();
+
+        let mut diag = vec![0.0f64; n_free];
+        for (fi, &id) in free_nodes.iter().enumerate() {
+            let iz = id / stride_z;
+            let rem = id % stride_z;
+            let iy = rem / nx;
+            let ix = rem % nx;
+            let mut d = 0.0;
+            if ix > 0 {
+                d += wx[id - 1];
+            }
+            if ix + 1 < nx {
+                d += wx[id];
+            }
+            if iy > 0 {
+                d += wy[id - nx];
+            }
+            if iy + 1 < ny {
+                d += wy[id];
+            }
+            if iz > 0 {
+                d += wz[id - stride_z];
+            }
+            if iz + 1 < nz {
+                d += wz[id];
+            }
+            diag[fi] = d;
+        }
+
+        (0..net_count)
+            .into_par_iter()
+            .map(|src| {
+                if cond_nodes_by_net[src].is_empty() {
+                    return (vec![0.0; net_count], 0);
+                }
+                // Assemble RHS for free nodes adjacent to `src` (phi_src = 1.0).
+                let mut rhs = vec![0.0f64; n_free];
+                for &cid in &cond_nodes_by_net[src] {
                     let iz = cid / stride_z;
                     let rem = cid % stride_z;
                     let iy = rem / nx;
                     let ix = rem % nx;
-                    if ix > 0 && node_kind[cid - 1] != target as i32 {
-                        q_af += wx[cid - 1] * (v0 - phi[cid - 1]);
+                    if ix > 0 && free_map[cid - 1] != usize::MAX {
+                        rhs[free_map[cid - 1]] += wx[cid - 1];
                     }
-                    if ix + 1 < nx && node_kind[cid + 1] != target as i32 {
-                        q_af += wx[cid] * (v0 - phi[cid + 1]);
+                    if ix + 1 < nx && free_map[cid + 1] != usize::MAX {
+                        rhs[free_map[cid + 1]] += wx[cid];
                     }
-                    if iy > 0 && node_kind[cid - nx] != target as i32 {
-                        q_af += wy[cid - nx] * (v0 - phi[cid - nx]);
+                    if iy > 0 && free_map[cid - nx] != usize::MAX {
+                        rhs[free_map[cid - nx]] += wy[cid - nx];
                     }
-                    if iy + 1 < ny && node_kind[cid + nx] != target as i32 {
-                        q_af += wy[cid] * (v0 - phi[cid + nx]);
+                    if iy + 1 < ny && free_map[cid + nx] != usize::MAX {
+                        rhs[free_map[cid + nx]] += wy[cid];
                     }
-                    if iz > 0 && node_kind[cid - stride_z] != target as i32 {
-                        q_af += wz[cid - stride_z] * (v0 - phi[cid - stride_z]);
+                    if iz > 0 && free_map[cid - stride_z] != usize::MAX {
+                        rhs[free_map[cid - stride_z]] += wz[cid - stride_z];
                     }
-                    if iz + 1 < nz && node_kind[cid + stride_z] != target as i32 {
-                        q_af += wz[cid] * (v0 - phi[cid + stride_z]);
+                    if iz + 1 < nz && free_map[cid + stride_z] != usize::MAX {
+                        rhs[free_map[cid + stride_z]] += wz[cid];
                     }
                 }
-                col[target] = q_af * 1e-3;
-            }
-            (col, iters)
-        })
-        .collect();
+
+                // Jacobi-preconditioned Conjugate Gradient on the 3D free-node stencil.
+                let mut x = vec![0.0f64; n_free];
+                let iters = solve_stencil_pcg(
+                    nx,
+                    ny,
+                    nz,
+                    &free_nodes,
+                    &free_map,
+                    &diag,
+                    &wx,
+                    &wy,
+                    &wz,
+                    &rhs,
+                    &mut x,
+                    config.tolerance,
+                    config.max_iters,
+                );
+
+                // Reconstruct full potential field `phi` on all grid nodes and integrate exact flux.
+                let mut phi = vec![0.0f64; total_nodes];
+                for (fi, &id) in free_nodes.iter().enumerate() {
+                    phi[id] = x[fi];
+                }
+                for &cid in &cond_nodes_by_net[src] {
+                    phi[cid] = 1.0;
+                }
+
+                let col = integrate_maxwell_column(
+                    nx,
+                    ny,
+                    nz,
+                    &node_kind,
+                    &cond_nodes_by_net,
+                    &wx,
+                    &wy,
+                    &wz,
+                    &phi,
+                );
+                (col, iters)
+            })
+            .collect()
+    };
 
     // 5. Symmetrize Maxwell matrix and split into positive ground & coupling capacitances.
     let mut c_mat = vec![vec![0.0f64; net_count]; net_count];
@@ -555,14 +708,65 @@ pub fn solve_cap_matrix_3d_fd(
         ground_ff[i] = (c_mat[i][i] - sum_coup).max(0.0);
     }
 
-    CapMatrix3d {
-        net_count,
-        ground_ff,
-        coupling_ff,
-        grid_dims: [nx, ny, nz],
-        max_asymmetry_ff: max_asym,
-        avg_iters: total_iters as f64 / net_count.max(1) as f64,
+    Ok((
+        CapMatrix3d {
+            net_count,
+            ground_ff,
+            coupling_ff,
+            grid_dims: [nx, ny, nz],
+            max_asymmetry_ff: max_asym,
+            avg_iters: total_iters as f64 / net_count.max(1) as f64,
+        },
+        decision,
+    ))
+}
+
+/// Integrate exact discrete Gauss flux around every net's conductor surface to form
+/// one Maxwell capacitance matrix column (`fF`).
+fn integrate_maxwell_column(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    node_kind: &[i32],
+    cond_nodes_by_net: &[Vec<usize>],
+    wx: &[f64],
+    wy: &[f64],
+    wz: &[f64],
+    phi: &[f64],
+) -> Vec<f64> {
+    let stride_z = nx * ny;
+    let net_count = cond_nodes_by_net.len();
+    let mut col = vec![0.0f64; net_count];
+    for target in 0..net_count {
+        let mut q_af = 0.0f64;
+        for &cid in &cond_nodes_by_net[target] {
+            let v0 = phi[cid];
+            let iz = cid / stride_z;
+            let rem = cid % stride_z;
+            let iy = rem / nx;
+            let ix = rem % nx;
+            if ix > 0 && node_kind[cid - 1] != target as i32 {
+                q_af += wx[cid - 1] * (v0 - phi[cid - 1]);
+            }
+            if ix + 1 < nx && node_kind[cid + 1] != target as i32 {
+                q_af += wx[cid] * (v0 - phi[cid + 1]);
+            }
+            if iy > 0 && node_kind[cid - nx] != target as i32 {
+                q_af += wy[cid - nx] * (v0 - phi[cid - nx]);
+            }
+            if iy + 1 < ny && node_kind[cid + nx] != target as i32 {
+                q_af += wy[cid] * (v0 - phi[cid + nx]);
+            }
+            if iz > 0 && node_kind[cid - stride_z] != target as i32 {
+                q_af += wz[cid - stride_z] * (v0 - phi[cid - stride_z]);
+            }
+            if iz + 1 < nz && node_kind[cid + stride_z] != target as i32 {
+                q_af += wz[cid] * (v0 - phi[cid + stride_z]);
+            }
+        }
+        col[target] = q_af * 1e-3;
     }
+    col
 }
 
 fn solve_stencil_pcg(
@@ -780,5 +984,114 @@ mod tests {
         );
         // Identical symmetric wires must have identical self & ground capacitances.
         assert!((res.ground_ff[0] - res.ground_ff[1]).abs() < 1e-5);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fd3d_gpu_matches_cpu_within_1e_5_on_multi_conductor_geometry() {
+        let dielectrics = vec![
+            DielectricLayer {
+                name: "IMD1".into(),
+                z_bottom_um: 0.0,
+                z_top_um: 1.5,
+                eps_r: 3.9,
+            },
+            DielectricLayer {
+                name: "IMD2".into(),
+                z_bottom_um: 1.5,
+                z_top_um: 20.0,
+                eps_r: 4.3,
+            },
+        ];
+        // Four-conductor multi-layer bus + crossing metal2 strap.
+        let boxes = vec![
+            ConductorBox3d {
+                net_idx: 0,
+                x0: 0.0,
+                y0: 0.0,
+                z0: 0.8,
+                x1: 3.0,
+                y1: 0.2,
+                z1: 1.2,
+            },
+            ConductorBox3d {
+                net_idx: 1,
+                x0: 0.0,
+                y0: 0.4,
+                z0: 0.8,
+                x1: 3.0,
+                y1: 0.6,
+                z1: 1.2,
+            },
+            ConductorBox3d {
+                net_idx: 2,
+                x0: 0.0,
+                y0: 0.8,
+                z0: 0.8,
+                x1: 3.0,
+                y1: 1.0,
+                z1: 1.2,
+            },
+            ConductorBox3d {
+                net_idx: 3,
+                x0: 1.0,
+                y0: -0.2,
+                z0: 1.6,
+                x1: 1.4,
+                y1: 1.2,
+                z1: 2.0,
+            },
+        ];
+        let base_cfg = Fd3dConfig {
+            h_min_um: 0.12,
+            h_max_um: 1.0,
+            pad_um: 2.0,
+            max_axis_pts: 32,
+            tolerance: 1e-8,
+            max_iters: 2500,
+            ..Fd3dConfig::default()
+        };
+        let (cpu, cpu_dec) = solve_cap_matrix_3d_fd_with_device(4, &boxes, &dielectrics, &base_cfg)
+            .expect("CPU FD3D solve");
+        assert!(!cpu_dec.uses_gpu());
+
+        let gpu_cfg = Fd3dConfig {
+            device: DeviceChoice::Gpu,
+            ..base_cfg
+        };
+        let (gpu, gpu_dec) = solve_cap_matrix_3d_fd_with_device(4, &boxes, &dielectrics, &gpu_cfg)
+            .expect("GPU FD3D solve");
+        assert!(
+            gpu_dec.uses_gpu(),
+            "expected Metal GPU decision: {gpu_dec:?}"
+        );
+        assert_eq!(cpu.grid_dims, gpu.grid_dims);
+
+        for i in 0..4 {
+            let rel =
+                (cpu.ground_ff[i] - gpu.ground_ff[i]).abs() / cpu.ground_ff[i].abs().max(1e-9);
+            assert!(
+                rel < 1e-5,
+                "ground[{i}] mismatch: cpu={} gpu={} (rel={rel:.3e})",
+                cpu.ground_ff[i],
+                gpu.ground_ff[i]
+            );
+            for j in 0..4 {
+                if i == j {
+                    continue;
+                }
+                let denom = cpu.coupling_ff[i][j]
+                    .abs()
+                    .max(cpu.ground_ff[i].abs())
+                    .max(1e-9);
+                let rel_c = (cpu.coupling_ff[i][j] - gpu.coupling_ff[i][j]).abs() / denom;
+                assert!(
+                    rel_c < 1e-5,
+                    "coupling[{i}][{j}] mismatch: cpu={} gpu={} (rel={rel_c:.3e})",
+                    cpu.coupling_ff[i][j],
+                    gpu.coupling_ff[i][j]
+                );
+            }
+        }
     }
 }

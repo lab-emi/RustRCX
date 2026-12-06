@@ -17,6 +17,7 @@ rustrcx-profile.workspace = true
 rustrcx-formats.workspace = true
 rustrcx-gds.workspace = true
 rustrcx-solver.workspace = true
+rusteda-compute.workspace = true
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true

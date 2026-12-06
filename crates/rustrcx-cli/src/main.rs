@@ -2,7 +2,8 @@
 //! Hybrid), 2D FVM sheet resistance, TICER reduction, Y(jw) admittance verification,
 //! SPICE/SPEF/overlay generation, and fast local region inspection.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
 use rustrcx_core::geom::Rect;
 use rustrcx_core::local::{LocalShape, inspect_shapes};
 use rustrcx_formats::overlay::EXTRACT_REPORT_SCHEMA;
@@ -17,25 +18,116 @@ use rustrcx_profile::{
 };
 use rustrcx_solver::{
     AdmittanceCheckReport, Bem3dConfig, Fd3dConfig, ReduceMode, SolverEngine, layout_to_3d_boxes,
-    reduce_rc_network, refine_with_3d_solver, solve_cap_matrix_3d_bem, solve_cap_matrix_3d_fd,
-    verify_admittance_sweep,
+    reduce_rc_network, refine_with_3d_solver_checked, solve_cap_matrix_3d_bem_with_device,
+    solve_cap_matrix_3d_fd_with_device, verify_admittance_sweep,
 };
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
+
+const AFTER_HELP: &str = "\
+Getting Started:
+  # Extract RC parasitics to SPICE and SPEF (2.5D engine, default CPU):
+  rustrcx extract-gds cell.gds --pdk ihp-sg13g2 --out-spice cell.pex.sp --out-spef cell.spef
+
+  # Extract with 3D finite-volume field refinement on Apple Metal GPU (or auto):
+  rustrcx extract-gds cell.gds --engine 3d-fd --device auto --format json
+
+  # Standalone 3D Maxwell capacitance solve (FD or BEM) with Metal GPU acceleration:
+  rustrcx solve3d cell.gds --engine 3d-fd --h-min 0.08 --max-axis 64 --device gpu --verbose
+  rustrcx solve3d cell.gds --engine 3d-bem --bem-max-panels 2048 --device auto --format json
+
+  # List cells or inspect a bounding box for local parasitic hotspots:
+  rustrcx list-cells design.gds --format json
+  rustrcx inspect-region design.gds --bbox 0,0,10000,10000";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliDevice {
+    Cpu,
+    Gpu,
+    Auto,
+    Metal,
+    Cuda,
+}
+
+impl From<CliDevice> for DeviceChoice {
+    fn from(value: CliDevice) -> Self {
+        match value {
+            CliDevice::Cpu => Self::Cpu,
+            CliDevice::Gpu => Self::Gpu,
+            CliDevice::Auto => Self::Auto,
+            CliDevice::Metal => Self::Metal,
+            CliDevice::Cuda => Self::Cuda,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Solve3dEngine {
+    Fd,
+    Bem,
+}
+
+impl Solve3dEngine {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "3d" | "3d-fd" | "fd" | "fd3d" => Ok(Self::Fd),
+            "3d-bem" | "bem" | "bem3d" | "fastercap" => Ok(Self::Bem),
+            _ => Err(format!(
+                "unsupported 3D engine '{raw}' (expected '3d-fd' or '3d-bem')"
+            )),
+        }
+    }
+
+    const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Fd => "3d-fd",
+            Self::Bem => "3d-bem",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rustrcx",
     version,
-    about = "Pure-Rust 2.5D/3D parasitic extraction engine (GDSII -> SPICE/SPEF/Overlay) for RustEDA"
+    about = "Pure-Rust 2.5D/3D parasitic extraction engine (GDSII -> SPICE/SPEF/Overlay) for RustEDA",
+    after_help = AFTER_HELP
 )]
 struct Cli {
-    /// Number of Rayon worker threads (default: all logical cores).
+    /// Number of Rayon worker threads (`0` = all logical cores, default: all logical cores).
     #[arg(long, global = true)]
     threads: Option<usize>,
+
+    /// Compute accelerator (`cpu`, `gpu`, `auto`, `metal`, `cuda`; reads `$RUSTEDA_DEVICE` when omitted).
+    #[arg(long, value_enum, global = true)]
+    device: Option<CliDevice>,
+
+    /// Output format (`text` or `json`).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text, global = true)]
+    format: OutputFormat,
+
+    /// Emit structured JSON summary on stdout (alias for `--format json`).
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Suppress non-essential status output.
+    #[arg(short, long, global = true)]
+    quiet: bool,
+
+    /// Print verbose diagnostics (including accelerator selection) to stderr.
+    #[arg(short, long, global = true)]
+    verbose: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -98,11 +190,17 @@ struct ExtractGdsArgs {
     #[arg(long, default_value_t = 0.01)]
     check_max_relative_error: f64,
     /// 3D FD minimum grid spacing near edges (um).
-    #[arg(long, default_value_t = 0.08)]
+    #[arg(long, visible_alias = "h-min", default_value_t = 0.08)]
     fd_hmin: f64,
     /// 3D FD maximum grid lines per axis.
-    #[arg(long, default_value_t = 56)]
+    #[arg(long, visible_alias = "max-axis", default_value_t = 56)]
     fd_max_axis: usize,
+    /// 3D BEM maximum total surface panels across all conductors.
+    #[arg(long, default_value_t = 2048)]
+    bem_max_panels: usize,
+    /// 3D BEM target maximum panel edge length (um).
+    #[arg(long, default_value_t = 0.5)]
+    bem_max_panel_um: f64,
     /// 2D FVM maximum grid lines per axis per polygon island.
     #[arg(long, default_value_t = 32)]
     fvm_grid_max: usize,
@@ -115,9 +213,6 @@ struct ExtractGdsArgs {
     /// Output `RustLayout` parasitic overlay JSON (`rustrcx.overlay.v1`) path.
     #[arg(long)]
     out_overlay: Option<PathBuf>,
-    /// Emit structured JSON summary on stdout.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -136,12 +231,18 @@ enum Command {
         /// 3D engine (`3d-fd` or `3d-bem`).
         #[arg(long, default_value = "3d-fd")]
         engine: String,
-        #[arg(long, default_value_t = 0.08)]
+        /// 3D FD minimum grid spacing near edges (um).
+        #[arg(long, visible_alias = "fd-hmin", default_value_t = 0.08)]
         h_min: f64,
-        #[arg(long, default_value_t = 64)]
+        /// 3D FD maximum grid lines per axis.
+        #[arg(long, visible_alias = "fd-max-axis", default_value_t = 64)]
         max_axis: usize,
-        #[arg(long)]
-        json: bool,
+        /// 3D BEM maximum total surface panels across all conductors.
+        #[arg(long, default_value_t = 2048)]
+        bem_max_panels: usize,
+        /// 3D BEM target maximum panel edge length (um).
+        #[arg(long, default_value_t = 0.5)]
+        bem_max_panel_um: f64,
     },
     /// Fast local bounding-box parasitic inspection returning `rustrcx.overlay.v1` JSON.
     InspectRegion {
@@ -159,14 +260,31 @@ enum Command {
         max_hotspots: usize,
     },
     /// List cells and top-level hierarchy in a GDSII file.
-    ListCells {
-        gds: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
+    ListCells { gds: PathBuf },
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
+struct DeviceReport {
+    requested: &'static str,
+    selected: &'static str,
+    task: &'static str,
+    reason: String,
+    hardware: String,
+}
+
+impl From<&DeviceDecision> for DeviceReport {
+    fn from(d: &DeviceDecision) -> Self {
+        Self {
+            requested: d.requested.name(),
+            selected: d.selected.name(),
+            task: d.task.name(),
+            reason: d.reason.clone(),
+            hardware: d.hardware.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct ExtractSummary {
     schema: &'static str,
     status: &'static str,
@@ -175,6 +293,7 @@ struct ExtractSummary {
     corner: String,
     engine: String,
     mode: String,
+    device: DeviceReport,
     elapsed_ms: f64,
     nets: usize,
     shapes: usize,
@@ -248,22 +367,44 @@ fn parse_bbox(spec: &str) -> Result<Rect, String> {
     Ok(Rect::new(parts[0], parts[1], parts[2], parts[3]))
 }
 
-fn main() {
-    if let Err(err) = run() {
-        eprintln!("ERROR: {err}");
-        std::process::exit(2);
-    }
-}
-
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    if let Some(n) = cli.threads {
-        if n > 0 {
+fn resolve_threads(threads: Option<usize>) -> usize {
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    match threads {
+        None => available,
+        Some(0) => {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(available)
+                .build_global();
+            available
+        }
+        Some(n) => {
             let _ = rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
                 .build_global();
+            n
         }
     }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("ERROR: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let resolved_threads = resolve_threads(cli.threads);
+    let device_choice = DeviceChoice::resolve_cli(cli.device.map(DeviceChoice::from));
+    let use_json = cli.json || cli.format == OutputFormat::Json;
+    let quiet = cli.quiet;
+    let verbose = cli.verbose && !quiet;
 
     match cli.command {
         Command::ExtractGds(args) => {
@@ -288,11 +429,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 check_max_relative_error,
                 fd_hmin,
                 fd_max_axis,
+                bem_max_panels,
+                bem_max_panel_um,
                 fvm_grid_max,
                 out_spice,
                 out_spef,
                 out_overlay,
-                json,
             } = *args;
             let started = Instant::now();
             let pdk_kind = PdkKind::parse(&pdk).ok_or_else(|| {
@@ -369,27 +511,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let fd_cfg = Fd3dConfig {
                 h_min_um: fd_hmin,
                 max_axis_pts: fd_max_axis,
+                device: device_choice,
                 ..Fd3dConfig::default()
             };
-            let bem_cfg = Bem3dConfig::default();
+            let bem_cfg = Bem3dConfig {
+                max_panels: bem_max_panels,
+                max_panel_um: bem_max_panel_um,
+                device: device_choice,
+                ..Bem3dConfig::default()
+            };
 
+            let mut resolved_decision: Option<DeviceDecision> = None;
             let mut flat_result = if hierarchy.is_none() {
                 let base = extract_gds_file(&gds, &stack, &cfg)?;
-                Some(
-                    refine_with_3d_solver(
-                        base,
-                        &stack,
-                        solver_engine,
-                        ext_mode,
-                        &fd_cfg,
-                        &bem_cfg,
-                        fvm_grid_max,
-                    )
-                    .0,
-                )
+                let (refined, _mat, decision) = refine_with_3d_solver_checked(
+                    base,
+                    &stack,
+                    solver_engine,
+                    ext_mode,
+                    &fd_cfg,
+                    &bem_cfg,
+                    fvm_grid_max,
+                )?;
+                resolved_decision = decision;
+                Some(refined)
             } else {
                 None
             };
+            let device_decision = match resolved_decision {
+                Some(d) => d,
+                None => select_device(
+                    device_choice,
+                    &WorkloadProfile::serial_or_io(resolved_threads),
+                )?,
+            };
+            if verbose {
+                eprintln!("[rustrcx] {}", device_decision.summary_line());
+            }
 
             let red_mode = match reduce.to_ascii_lowercase().as_str() {
                 "none" => ReduceMode::None,
@@ -458,10 +616,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fs::write(ov_path, serde_json::to_string_pretty(&overlay)?)?;
             }
 
+            let admittance_passed = admittance_check.as_ref().is_none_or(|c| c.passed);
             let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
             let summary = ExtractSummary {
                 schema: EXTRACT_REPORT_SCHEMA,
-                status: if admittance_check.as_ref().is_none_or(|c| c.passed) {
+                status: if admittance_passed {
                     "ok"
                 } else {
                     "admittance_failed"
@@ -471,6 +630,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 corner: result.corner.clone(),
                 engine: result.engine.clone(),
                 mode: mode.to_ascii_lowercase(),
+                device: DeviceReport::from(&device_decision),
                 elapsed_ms,
                 nets: result.layout.nets.len(),
                 shapes: result.layout.shapes.len(),
@@ -495,14 +655,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 admittance_check,
             };
 
-            if json {
+            if use_json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
+            } else if !quiet {
                 println!(
-                    "RustRCX [{} | {} | {}] cell='{}' ({:.2} ms): {} nets, {} shapes, {} MOSFETs, C_gnd={:.3} fF, C_coup={:.3} fF, R_tot={:.2} ohm",
+                    "RustRCX [{} | {} | {} | {}] cell='{}' ({:.2} ms): {} nets, {} shapes, {} MOSFETs, C_gnd={:.3} fF, C_coup={:.3} fF, R_tot={:.2} ohm",
                     summary.pdk,
                     summary.corner,
                     summary.engine,
+                    summary.device.selected,
                     summary.cell,
                     summary.elapsed_ms,
                     summary.nets,
@@ -512,6 +673,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     summary.total_coupling_ff,
                     summary.total_resistance_ohm
                 );
+            }
+            if !admittance_passed {
+                return Ok(ExitCode::from(1));
             }
         }
 
@@ -523,49 +687,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             engine,
             h_min,
             max_axis,
-            json,
+            bem_max_panels,
+            bem_max_panel_um,
         } => {
             let started = Instant::now();
-            let pdk_kind = PdkKind::parse(&pdk).ok_or("unsupported PDK")?;
-            let corner_kind = Corner::parse(&corner).ok_or("unsupported corner")?;
+            let engine_kind = Solve3dEngine::parse(&engine)?;
+            let pdk_kind = PdkKind::parse(&pdk).ok_or_else(|| {
+                format!("unsupported PDK '{pdk}' (use sky130A, ihp-sg13g2, gf180mcuD)")
+            })?;
+            let corner_kind = Corner::parse(&corner)
+                .ok_or_else(|| format!("unsupported corner '{corner}' (use min, nom, max)"))?;
             let stack = builtin_stack(pdk_kind, corner_kind);
             let lib = read_gds_file(&gds)?;
             let flat = lib.flatten(cell.as_deref(), &[])?;
             let res = extract_flattened_layout(&flat, &stack, &GdsExtractConfig::default());
             let boxes = layout_to_3d_boxes(&res.layout, &stack);
             let n_nets = res.layout.nets.len();
-            let mat = if engine.eq_ignore_ascii_case("3d-bem") || engine.eq_ignore_ascii_case("bem")
-            {
-                solve_cap_matrix_3d_bem(n_nets, &boxes, &Bem3dConfig::default())
-            } else {
-                solve_cap_matrix_3d_fd(
+            let (mat, device_decision) = match engine_kind {
+                Solve3dEngine::Bem => solve_cap_matrix_3d_bem_with_device(
+                    n_nets,
+                    &boxes,
+                    &Bem3dConfig {
+                        max_panels: bem_max_panels,
+                        max_panel_um: bem_max_panel_um,
+                        device: device_choice,
+                        ..Bem3dConfig::default()
+                    },
+                )?,
+                Solve3dEngine::Fd => solve_cap_matrix_3d_fd_with_device(
                     n_nets,
                     &boxes,
                     &stack.dielectrics,
                     &Fd3dConfig {
                         h_min_um: h_min,
                         max_axis_pts: max_axis,
+                        device: device_choice,
                         ..Fd3dConfig::default()
                     },
-                )
+                )?,
             };
+            if verbose {
+                eprintln!("[rustrcx] {}", device_decision.summary_line());
+            }
             let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
             let net_names: Vec<&str> = res.layout.nets.iter().map(|n| n.name.as_str()).collect();
-            if json {
+            let device_report = DeviceReport::from(&device_decision);
+            if use_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "cell": res.layout.top_cell,
-                        "engine": engine,
+                        "engine": engine_kind.canonical_name(),
+                        "device": device_report,
                         "elapsed_ms": elapsed_ms,
                         "net_names": net_names,
                         "matrix": mat,
                     }))?
                 );
-            } else {
+            } else if !quiet {
                 println!(
-                    "3D Solve [{}] cell='{}' ({:.2} ms) grid={:?} avg_iters={:.1} max_asym={:.2e} fF",
-                    engine,
+                    "3D Solve [{} | {}] cell='{}' ({:.2} ms) grid={:?} avg_iters={:.1} max_asym={:.2e} fF",
+                    engine_kind.canonical_name(),
+                    device_decision.selected.name(),
                     res.layout.top_cell,
                     elapsed_ms,
                     mat.grid_dims,
@@ -590,8 +773,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bbox,
             max_hotspots,
         } => {
-            let pdk_kind = PdkKind::parse(&pdk).ok_or("unsupported PDK")?;
-            let corner_kind = Corner::parse(&corner).ok_or("unsupported corner")?;
+            let pdk_kind = PdkKind::parse(&pdk).ok_or_else(|| {
+                format!("unsupported PDK '{pdk}' (use sky130A, ihp-sg13g2, gf180mcuD)")
+            })?;
+            let corner_kind = Corner::parse(&corner)
+                .ok_or_else(|| format!("unsupported corner '{corner}' (use min, nom, max)"))?;
+            let decision = select_device(
+                device_choice,
+                &WorkloadProfile::serial_or_io(resolved_threads),
+            )?;
+            if verbose {
+                eprintln!("[rustrcx] {}", decision.summary_line());
+            }
             let stack = builtin_stack(pdk_kind, corner_kind);
             let lib = read_gds_file(&gds)?;
             let flat = lib.flatten(cell.as_deref(), &[])?;
@@ -614,10 +807,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
 
-        Command::ListCells { gds, json } => {
+        Command::ListCells { gds } => {
+            let decision = select_device(
+                device_choice,
+                &WorkloadProfile::serial_or_io(resolved_threads),
+            )?;
+            if verbose {
+                eprintln!("[rustrcx] {}", decision.summary_line());
+            }
             let lib = read_gds_file(&gds)?;
             let tops = lib.top_cells();
-            if json {
+            if use_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -627,7 +827,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         "cells": lib.cells.keys().collect::<Vec<_>>(),
                     }))?
                 );
-            } else {
+            } else if !quiet {
                 println!(
                     "GDSII dbu_per_um={} cells={} top={:?}",
                     lib.dbu_per_um,
@@ -646,5 +846,91 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve3d_engine_rejects_unknown_names() {
+        assert_eq!(Solve3dEngine::parse("3d-fd"), Ok(Solve3dEngine::Fd));
+        assert_eq!(Solve3dEngine::parse("3d-bem"), Ok(Solve3dEngine::Bem));
+        assert_eq!(Solve3dEngine::parse("bem"), Ok(Solve3dEngine::Bem));
+        assert!(Solve3dEngine::parse("2.5d").is_err());
+        assert!(Solve3dEngine::parse("unknown-solver").is_err());
+    }
+
+    #[test]
+    fn cli_parses_global_flags_and_aliases() {
+        let cli = Cli::try_parse_from([
+            "rustrcx",
+            "extract-gds",
+            "dummy.gds",
+            "--device",
+            "auto",
+            "--format",
+            "json",
+            "--threads",
+            "0",
+            "-v",
+            "--h-min",
+            "0.1",
+            "--max-axis",
+            "48",
+            "--bem-max-panels",
+            "1024",
+            "--bem-max-panel-um",
+            "0.25",
+        ])
+        .expect("extract-gds aliases should parse");
+        assert_eq!(cli.device, Some(CliDevice::Auto));
+        assert_eq!(cli.format, OutputFormat::Json);
+        assert_eq!(cli.threads, Some(0));
+        assert!(cli.verbose);
+        match cli.command {
+            Command::ExtractGds(args) => {
+                assert!((args.fd_hmin - 0.1).abs() < 1e-12);
+                assert_eq!(args.fd_max_axis, 48);
+                assert_eq!(args.bem_max_panels, 1024);
+                assert!((args.bem_max_panel_um - 0.25).abs() < 1e-12);
+            }
+            _ => panic!("expected ExtractGds"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "rustrcx",
+            "solve3d",
+            "dummy.gds",
+            "--fd-hmin",
+            "0.05",
+            "--fd-max-axis",
+            "72",
+            "--bem-max-panels",
+            "4096",
+            "--bem-max-panel-um",
+            "0.2",
+            "--json",
+            "-q",
+        ])
+        .expect("solve3d aliases should parse");
+        assert!(cli2.json);
+        assert!(cli2.quiet);
+        match cli2.command {
+            Command::Solve3d {
+                h_min,
+                max_axis,
+                bem_max_panels,
+                bem_max_panel_um,
+                ..
+            } => {
+                assert!((h_min - 0.05).abs() < 1e-12);
+                assert_eq!(max_axis, 72);
+                assert_eq!(bem_max_panels, 4096);
+                assert!((bem_max_panel_um - 0.2).abs() < 1e-12);
+            }
+            _ => panic!("expected Solve3d"),
+        }
+    }
 }

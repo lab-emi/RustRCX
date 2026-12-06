@@ -4,8 +4,10 @@
 //! physical dielectric stack and runs either full-cell 3D layered-dielectric FD,
 //! 3D BEM, or hybrid 2.5D + 3D critical-net refinement.
 
-use crate::bem3d::{Bem3dConfig, solve_cap_matrix_3d_bem};
-use crate::fd3d::{CapMatrix3d, ConductorBox3d, Fd3dConfig, solve_cap_matrix_3d_fd};
+use crate::bem3d::{Bem3dConfig, solve_cap_matrix_3d_bem_with_device};
+use crate::fd3d::{CapMatrix3d, ConductorBox3d, Fd3dConfig, solve_cap_matrix_3d_fd_with_device};
+use rusteda_compute::ComputeError;
+use rusteda_compute::device::DeviceDecision;
 use rustrcx_formats::spice::ExtractionMode;
 use rustrcx_gds::{ConnectedLayout, GdsExtractionResult, build_distributed_rc_network};
 use rustrcx_profile::{ConductorKind, ProcessStack};
@@ -109,8 +111,80 @@ pub fn refine_with_3d_solver(
     bem_cfg: &Bem3dConfig,
     fvm_grid_max: usize,
 ) -> (GdsExtractionResult, Option<CapMatrix3d>) {
+    match refine_3d_in_place(
+        &mut base,
+        stack,
+        engine,
+        mode,
+        fd_cfg,
+        bem_cfg,
+        fvm_grid_max,
+    ) {
+        Ok((mat, _)) => (base, mat),
+        Err(_) => {
+            let mut cpu_fd = fd_cfg.clone();
+            let mut cpu_bem = bem_cfg.clone();
+            cpu_fd.device = rusteda_compute::device::DeviceChoice::Cpu;
+            cpu_bem.device = rusteda_compute::device::DeviceChoice::Cpu;
+            let (mat, _) = refine_3d_in_place(
+                &mut base,
+                stack,
+                engine,
+                mode,
+                &cpu_fd,
+                &cpu_bem,
+                fvm_grid_max,
+            )
+            .expect("CPU 3D solver is always available");
+            (base, mat)
+        }
+    }
+}
+
+/// Fallible counterpart to [`refine_with_3d_solver`] that propagates explicit GPU backend errors
+/// and returns the resolved [`DeviceDecision`] when a 3D solve executes.
+///
+/// # Errors
+/// Returns [`ComputeError`] when an explicitly requested GPU backend is unavailable.
+pub fn refine_with_3d_solver_checked(
+    mut base: GdsExtractionResult,
+    stack: &ProcessStack,
+    engine: SolverEngine,
+    mode: ExtractionMode,
+    fd_cfg: &Fd3dConfig,
+    bem_cfg: &Bem3dConfig,
+    fvm_grid_max: usize,
+) -> Result<
+    (
+        GdsExtractionResult,
+        Option<CapMatrix3d>,
+        Option<DeviceDecision>,
+    ),
+    ComputeError,
+> {
+    let (mat, decision) = refine_3d_in_place(
+        &mut base,
+        stack,
+        engine,
+        mode,
+        fd_cfg,
+        bem_cfg,
+        fvm_grid_max,
+    )?;
+    Ok((base, mat, decision))
+}
+
+fn refine_3d_in_place(
+    base: &mut GdsExtractionResult,
+    stack: &ProcessStack,
+    engine: SolverEngine,
+    mode: ExtractionMode,
+    fd_cfg: &Fd3dConfig,
+    bem_cfg: &Bem3dConfig,
+    fvm_grid_max: usize,
+) -> Result<(Option<CapMatrix3d>, Option<DeviceDecision>), ComputeError> {
     if matches!(engine, SolverEngine::Pex25d) || !mode.has_capacitance() {
-        return (base, None);
+        return Ok((None, None));
     }
 
     let n_nets = base.layout.nets.len();
@@ -120,18 +194,18 @@ pub fn refine_with_3d_solver(
         SolverEngine::Hybrid => n_nets <= 64,
     };
     if !use_3d || n_nets == 0 {
-        return (base, None);
+        return Ok((None, None));
     }
 
     let boxes = layout_to_3d_boxes(&base.layout, stack);
     if boxes.is_empty() {
-        return (base, None);
+        return Ok((None, None));
     }
 
-    let mat = match engine {
-        SolverEngine::Field3dBem => solve_cap_matrix_3d_bem(n_nets, &boxes, bem_cfg),
+    let (mat, decision) = match engine {
+        SolverEngine::Field3dBem => solve_cap_matrix_3d_bem_with_device(n_nets, &boxes, bem_cfg)?,
         SolverEngine::Field3dFd | SolverEngine::Hybrid | SolverEngine::Pex25d => {
-            solve_cap_matrix_3d_fd(n_nets, &boxes, &stack.dielectrics, fd_cfg)
+            solve_cap_matrix_3d_fd_with_device(n_nets, &boxes, &stack.dielectrics, fd_cfg)?
         }
     };
 
@@ -225,5 +299,5 @@ pub fn refine_with_3d_solver(
         fvm_grid_max,
     );
 
-    (base, Some(mat))
+    Ok((Some(mat), Some(decision)))
 }

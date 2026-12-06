@@ -2,8 +2,12 @@
 //! with analytical rectangular panel potential integration, grounded-substrate
 //! method of images, and parallel preconditioned GMRES (replaces external C++ FasterCap).
 
+use crate::device_serde;
 use crate::fd3d::{CapMatrix3d, ConductorBox3d, EPS0_AF_PER_UM};
 use rayon::prelude::*;
+use rusteda_compute::ComputeError;
+use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
+use rusteda_compute::linalg::dense_matvec_batch;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -22,6 +26,9 @@ pub struct Bem3dConfig {
     pub tolerance: f64,
     /// Maximum GMRES iterations.
     pub max_iters: usize,
+    /// Compute accelerator choice (`cpu`, `gpu`, `auto`, `metal`, `cuda`).
+    #[serde(default, with = "device_serde")]
+    pub device: DeviceChoice,
 }
 
 impl Default for Bem3dConfig {
@@ -33,6 +40,7 @@ impl Default for Bem3dConfig {
             grounded_substrate: true,
             tolerance: 1e-5,
             max_iters: 200,
+            device: DeviceChoice::Cpu,
         }
     }
 }
@@ -200,25 +208,74 @@ fn discretize_boxes(boxes: &[ConductorBox3d], mut h: f64, max_panels: usize) -> 
 }
 
 /// Solve the 3D Maxwell capacitance matrix using pure-Rust BEM + GMRES.
+///
+/// If an explicitly requested GPU backend is unavailable at runtime, falls back to the CPU
+/// solver; use [`solve_cap_matrix_3d_bem_with_device`] to receive backend errors and telemetry.
 #[must_use]
 pub fn solve_cap_matrix_3d_bem(
     net_count: usize,
     boxes: &[ConductorBox3d],
     config: &Bem3dConfig,
 ) -> CapMatrix3d {
+    match solve_cap_matrix_3d_bem_with_device(net_count, boxes, config) {
+        Ok((mat, _)) => mat,
+        Err(_) => {
+            let mut cpu_cfg = config.clone();
+            cpu_cfg.device = DeviceChoice::Cpu;
+            solve_cap_matrix_3d_bem_with_device(net_count, boxes, &cpu_cfg)
+                .expect("CPU BEM3D solver is always available")
+                .0
+        }
+    }
+}
+
+/// Solve the 3D Maxwell capacitance matrix using BEM + GMRES and return the resolved
+/// accelerator decision.
+///
+/// # Errors
+/// Returns [`ComputeError`] when an explicitly requested GPU backend is not compiled or fails.
+pub fn solve_cap_matrix_3d_bem_with_device(
+    net_count: usize,
+    boxes: &[ConductorBox3d],
+    config: &Bem3dConfig,
+) -> Result<(CapMatrix3d, DeviceDecision), ComputeError> {
+    let threads = rayon::current_num_threads();
     if net_count == 0 || boxes.is_empty() {
-        return CapMatrix3d {
-            net_count,
-            ground_ff: vec![0.0; net_count],
-            coupling_ff: vec![vec![0.0; net_count]; net_count],
-            grid_dims: [0, 0, 0],
-            max_asymmetry_ff: 0.0,
-            avg_iters: 0.0,
-        };
+        let decision = select_device(
+            config.device,
+            &WorkloadProfile::bem3d_solve(
+                0,
+                net_count,
+                config.max_iters,
+                threads,
+                cfg!(target_os = "macos"),
+            ),
+        )?;
+        return Ok((
+            CapMatrix3d {
+                net_count,
+                ground_ff: vec![0.0; net_count],
+                coupling_ff: vec![vec![0.0; net_count]; net_count],
+                grid_dims: [0, 0, 0],
+                max_asymmetry_ff: 0.0,
+                avg_iters: 0.0,
+            },
+            decision,
+        ));
     }
 
     let panels = discretize_boxes(boxes, config.max_panel_um, config.max_panels);
     let n = panels.len();
+    let decision = select_device(
+        config.device,
+        &WorkloadProfile::bem3d_solve(
+            n,
+            net_count,
+            config.max_iters,
+            threads,
+            cfg!(target_os = "macos"),
+        ),
+    )?;
     let inv_4pi_eps = 1.0 / (4.0 * PI * EPS0_AF_PER_UM * config.eps_r);
 
     // Assemble dense potential matrix P[i, j] in parallel (units: V / aC = 1/aF).
@@ -253,10 +310,16 @@ pub fn solve_cap_matrix_3d_bem(
         })
         .collect();
 
-    // Solve P q = rhs for each net excitation in parallel using preconditioned GMRES.
-    let cols: Vec<(Vec<f64>, usize)> = (0..net_count)
-        .into_par_iter()
-        .map(|src| {
+    // Solve P q = rhs for each net excitation using batched GPU GMRES + f64 defect correction
+    // when GPU is selected, or parallel CPU GMRES otherwise.
+    let cols: Vec<(Vec<f64>, usize)> = if decision.uses_gpu() {
+        let mut p_flat = Vec::with_capacity(n * n);
+        for row in &p_rows {
+            p_flat.extend_from_slice(row);
+        }
+        let mut active_nets = Vec::new();
+        let mut b_all = Vec::new();
+        for src in 0..net_count {
             let mut rhs = vec![0.0f64; n];
             let mut has_any = false;
             for (i, pan) in panels.iter().enumerate() {
@@ -265,18 +328,55 @@ pub fn solve_cap_matrix_3d_bem(
                     has_any = true;
                 }
             }
-            if !has_any {
-                return (vec![0.0; net_count], 0);
+            if has_any {
+                active_nets.push(src);
+                b_all.push(rhs);
             }
-            let (q, iters) =
-                solve_gmres(&p_rows, &inv_diag, &rhs, config.tolerance, config.max_iters);
-            let mut col = vec![0.0f64; net_count];
-            for (i, pan) in panels.iter().enumerate() {
-                col[pan.net] += q[i] * 1e-3; // aF -> fF
+        }
+        let mut out_cols = vec![(vec![0.0; net_count], 0usize); net_count];
+        if !active_nets.is_empty() {
+            let (q_all, iters_all) = solve_gmres_batched_gpu(
+                &p_flat,
+                n,
+                &inv_diag,
+                &b_all,
+                config.tolerance,
+                config.max_iters,
+            )?;
+            for ((&src, q), iters) in active_nets.iter().zip(&q_all).zip(iters_all) {
+                let mut col = vec![0.0f64; net_count];
+                for (i, pan) in panels.iter().enumerate() {
+                    col[pan.net] += q[i] * 1e-3; // aF -> fF
+                }
+                out_cols[src] = (col, iters);
             }
-            (col, iters)
-        })
-        .collect();
+        }
+        out_cols
+    } else {
+        (0..net_count)
+            .into_par_iter()
+            .map(|src| {
+                let mut rhs = vec![0.0f64; n];
+                let mut has_any = false;
+                for (i, pan) in panels.iter().enumerate() {
+                    if pan.net == src {
+                        rhs[i] = 1.0;
+                        has_any = true;
+                    }
+                }
+                if !has_any {
+                    return (vec![0.0; net_count], 0);
+                }
+                let (q, iters) =
+                    solve_gmres(&p_rows, &inv_diag, &rhs, config.tolerance, config.max_iters);
+                let mut col = vec![0.0f64; net_count];
+                for (i, pan) in panels.iter().enumerate() {
+                    col[pan.net] += q[i] * 1e-3; // aF -> fF
+                }
+                (col, iters)
+            })
+            .collect()
+    };
 
     let mut c_mat = vec![vec![0.0f64; net_count]; net_count];
     let mut total_iters = 0usize;
@@ -306,14 +406,222 @@ pub fn solve_cap_matrix_3d_bem(
         ground_ff[i] = (c_mat[i][i] - sum_coup).max(0.0);
     }
 
-    CapMatrix3d {
-        net_count,
-        ground_ff,
-        coupling_ff,
-        grid_dims: [n, 1, 1],
-        max_asymmetry_ff: max_asym,
-        avg_iters: total_iters as f64 / net_count.max(1) as f64,
+    Ok((
+        CapMatrix3d {
+            net_count,
+            ground_ff,
+            coupling_ff,
+            grid_dims: [n, 1, 1],
+            max_asymmetry_ff: max_asym,
+            avg_iters: total_iters as f64 / net_count.max(1) as f64,
+        },
+        decision,
+    ))
+}
+
+/// Batched multi-RHS left-Jacobi-preconditioned GMRES using GPU `dense_matvec_batch` for
+/// inner `P * v` products with exact `f64` outer defect-correction refinement.
+fn solve_gmres_batched_gpu(
+    p_flat: &[f64],
+    n: usize,
+    inv_diag: &[f64],
+    b_all: &[Vec<f64>],
+    tol: f64,
+    max_iters: usize,
+) -> Result<(Vec<Vec<f64>>, Vec<usize>), ComputeError> {
+    const MAX_REFINE_ROUNDS: usize = 4;
+
+    let n_rhs = b_all.len();
+    let mut x_all: Vec<Vec<f64>> = (0..n_rhs).map(|_| vec![0.0f64; n]).collect();
+    let mut iters_all = vec![0usize; n_rhs];
+    let b_prec_norm: Vec<f64> = b_all
+        .iter()
+        .map(|b| {
+            b.iter()
+                .zip(inv_diag)
+                .map(|(bi, d)| {
+                    let v = bi * d;
+                    v * v
+                })
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect();
+
+    for round in 0..MAX_REFINE_ROUNDS {
+        // Compute exact f64 residuals r = b - P x for all active RHS.
+        let residuals: Vec<Vec<f64>> = if round == 0 {
+            b_all.to_vec()
+        } else {
+            let mut x_mat = vec![0.0f64; n * n_rhs];
+            for c in 0..n_rhs {
+                for i in 0..n {
+                    x_mat[i * n_rhs + c] = x_all[c][i];
+                }
+            }
+            let px_mat = dense_matvec_batch(p_flat, &x_mat, n, n, n_rhs, false)?;
+            (0..n_rhs)
+                .map(|c| {
+                    (0..n)
+                        .map(|i| b_all[c][i] - px_mat[i * n_rhs + c])
+                        .collect()
+                })
+                .collect()
+        };
+
+        struct GmresLane {
+            rhs_idx: usize,
+            m_cap: usize,
+            beta: f64,
+            inner_tol: f64,
+            v: Vec<Vec<f64>>,
+            h: Vec<Vec<f64>>,
+            cs: Vec<f64>,
+            sn: Vec<f64>,
+            g: Vec<f64>,
+            k_final: usize,
+            done: bool,
+        }
+
+        let mut lanes: Vec<GmresLane> = Vec::new();
+        for c in 0..n_rhs {
+            if b_prec_norm[c] <= 1e-30 || iters_all[c] >= max_iters {
+                continue;
+            }
+            let r0: Vec<f64> = residuals[c]
+                .iter()
+                .zip(inv_diag)
+                .map(|(ri, d)| ri * d)
+                .collect();
+            let beta = r0.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let rel = beta / b_prec_norm[c];
+            if rel <= tol || beta <= 1e-30 {
+                continue;
+            }
+            let m_cap = (max_iters - iters_all[c]).min(n).max(1);
+            let inner_tol = (tol / rel * 0.4).clamp(2e-6, 0.05);
+            let mut v = Vec::with_capacity(m_cap + 1);
+            v.push(r0.iter().map(|&val| val / beta).collect());
+            let mut g = vec![0.0f64; m_cap + 1];
+            g[0] = beta;
+            lanes.push(GmresLane {
+                rhs_idx: c,
+                m_cap,
+                beta,
+                inner_tol,
+                v,
+                h: vec![vec![0.0f64; m_cap]; m_cap + 1],
+                cs: vec![0.0f64; m_cap],
+                sn: vec![0.0f64; m_cap],
+                g,
+                k_final: 0,
+                done: false,
+            });
+        }
+
+        if lanes.is_empty() {
+            break;
+        }
+
+        let max_j = lanes.iter().map(|l| l.m_cap).max().unwrap_or(0);
+        for j in 0..max_j {
+            let active_indices: Vec<usize> = lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(li, lane)| (!lane.done && j < lane.m_cap).then_some(li))
+                .collect();
+            if active_indices.is_empty() {
+                break;
+            }
+
+            let n_act = active_indices.len();
+            let mut v_mat = vec![0.0f64; n * n_act];
+            for (col, &li) in active_indices.iter().enumerate() {
+                let vj = &lanes[li].v[j];
+                for i in 0..n {
+                    v_mat[i * n_act + col] = vj[i];
+                }
+            }
+
+            // Batched Metal GPU dense matvec `P * V_j` across all active RHS simultaneously.
+            let pv_mat = dense_matvec_batch(p_flat, &v_mat, n, n, n_act, true)?;
+
+            for (col, &li) in active_indices.iter().enumerate() {
+                let lane = &mut lanes[li];
+                let mut w = vec![0.0f64; n];
+                for i in 0..n {
+                    w[i] = inv_diag[i] * pv_mat[i * n_act + col];
+                }
+                // Modified Gram-Schmidt orthogonalization.
+                for i in 0..=j {
+                    let dot: f64 = w.iter().zip(&lane.v[i]).map(|(a, b)| a * b).sum();
+                    lane.h[i][j] = dot;
+                    for l in 0..n {
+                        w[l] -= dot * lane.v[i][l];
+                    }
+                }
+                let h_next = w.iter().map(|val| val * val).sum::<f64>().sqrt();
+                lane.h[j + 1][j] = h_next;
+                if h_next > 1e-30 {
+                    lane.v.push(w.iter().map(|&val| val / h_next).collect());
+                } else {
+                    lane.v.push(vec![0.0; n]);
+                }
+
+                // Apply previous Givens rotations to column j of H.
+                for i in 0..j {
+                    let tmp = lane.cs[i] * lane.h[i][j] + lane.sn[i] * lane.h[i + 1][j];
+                    lane.h[i + 1][j] = -lane.sn[i] * lane.h[i][j] + lane.cs[i] * lane.h[i + 1][j];
+                    lane.h[i][j] = tmp;
+                }
+                let denom = lane.h[j][j].hypot(lane.h[j + 1][j]);
+                if denom > 1e-30 {
+                    lane.cs[j] = lane.h[j][j] / denom;
+                    lane.sn[j] = lane.h[j + 1][j] / denom;
+                } else {
+                    lane.cs[j] = 1.0;
+                    lane.sn[j] = 0.0;
+                }
+                lane.h[j][j] = lane.cs[j] * lane.h[j][j] + lane.sn[j] * lane.h[j + 1][j];
+                lane.h[j + 1][j] = 0.0;
+                let g_next = -lane.sn[j] * lane.g[j];
+                lane.g[j] *= lane.cs[j];
+                lane.g[j + 1] = g_next;
+
+                lane.k_final = j + 1;
+                if lane.g[j + 1].abs() / lane.beta <= lane.inner_tol || h_next <= 1e-30 {
+                    lane.done = true;
+                }
+            }
+        }
+
+        // Back-substitute and accumulate corrections in exact f64.
+        for lane in &lanes {
+            let k = lane.k_final;
+            let mut y = vec![0.0f64; k];
+            for i in (0..k).rev() {
+                let mut sum = lane.g[i];
+                for j in (i + 1)..k {
+                    sum -= lane.h[i][j] * y[j];
+                }
+                y[i] = if lane.h[i][i].abs() > 1e-30 {
+                    sum / lane.h[i][i]
+                } else {
+                    0.0
+                };
+            }
+            let x = &mut x_all[lane.rhs_idx];
+            for j in 0..k {
+                let yj = y[j];
+                for i in 0..n {
+                    x[i] += yj * lane.v[j][i];
+                }
+            }
+            iters_all[lane.rhs_idx] += k;
+        }
     }
+
+    Ok((x_all, iters_all))
 }
 
 /// Left-Jacobi-preconditioned GMRES solver for dense `P q = b`.
@@ -451,6 +759,7 @@ mod tests {
             grounded_substrate: false,
             tolerance: 1e-7,
             max_iters: 100,
+            device: DeviceChoice::Cpu,
         };
         let res = solve_cap_matrix_3d_bem(1, &boxes, &cfg);
         let ref_ff = 0.660_678 * 4.0 * PI * EPS0_AF_PER_UM * 1e-3;
@@ -461,5 +770,90 @@ mod tests {
             res.ground_ff[0],
             rel_err * 100.0
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bem3d_gpu_matches_cpu_tightly_on_multi_conductor_geometry() {
+        let boxes = vec![
+            ConductorBox3d {
+                net_idx: 0,
+                x0: 0.0,
+                y0: 0.0,
+                z0: 1.0,
+                x1: 2.0,
+                y1: 0.3,
+                z1: 1.4,
+            },
+            ConductorBox3d {
+                net_idx: 1,
+                x0: 0.0,
+                y0: 0.5,
+                z0: 1.0,
+                x1: 2.0,
+                y1: 0.8,
+                z1: 1.4,
+            },
+            ConductorBox3d {
+                net_idx: 2,
+                x0: 0.5,
+                y0: -0.2,
+                z0: 1.8,
+                x1: 1.5,
+                y1: 1.0,
+                z1: 2.1,
+            },
+        ];
+        let cpu_cfg = Bem3dConfig {
+            eps_r: 4.1,
+            max_panel_um: 0.35,
+            max_panels: 1024,
+            grounded_substrate: true,
+            tolerance: 1e-7,
+            max_iters: 150,
+            device: DeviceChoice::Cpu,
+        };
+        let (cpu, cpu_dec) =
+            solve_cap_matrix_3d_bem_with_device(3, &boxes, &cpu_cfg).expect("CPU BEM3D solve");
+        assert!(!cpu_dec.uses_gpu());
+
+        let gpu_cfg = Bem3dConfig {
+            device: DeviceChoice::Gpu,
+            ..cpu_cfg
+        };
+        let (gpu, gpu_dec) =
+            solve_cap_matrix_3d_bem_with_device(3, &boxes, &gpu_cfg).expect("GPU BEM3D solve");
+        assert!(
+            gpu_dec.uses_gpu(),
+            "expected Metal GPU decision: {gpu_dec:?}"
+        );
+        assert_eq!(cpu.grid_dims, gpu.grid_dims);
+
+        for i in 0..3 {
+            let rel =
+                (cpu.ground_ff[i] - gpu.ground_ff[i]).abs() / cpu.ground_ff[i].abs().max(1e-9);
+            assert!(
+                rel < 1e-5,
+                "BEM ground[{i}] mismatch: cpu={} gpu={} (rel={rel:.3e})",
+                cpu.ground_ff[i],
+                gpu.ground_ff[i]
+            );
+            for j in 0..3 {
+                if i == j {
+                    continue;
+                }
+                let denom = cpu.coupling_ff[i][j]
+                    .abs()
+                    .max(cpu.ground_ff[i].abs())
+                    .max(1e-9);
+                let rel_c = (cpu.coupling_ff[i][j] - gpu.coupling_ff[i][j]).abs() / denom;
+                assert!(
+                    rel_c < 1e-5,
+                    "BEM coupling[{i}][{j}] mismatch: cpu={} gpu={} (rel={rel_c:.3e})",
+                    cpu.coupling_ff[i][j],
+                    gpu.coupling_ff[i][j]
+                );
+            }
+        }
     }
 }
