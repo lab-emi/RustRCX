@@ -10,12 +10,18 @@ Build the release binary with Rust `1.100+`:
 cargo build --release -p rustrcx-cli
 ```
 
+Global options accepted before or after any subcommand:
+
+- `--device <auto|cpu|gpu|metal|cuda>` (default: `auto`, honoring `$RUSTEDA_DEVICE`): selects CPU or Apple Metal GPU for 3D-FD multi-RHS PCG (`2.0×` vs 12T CPU on 112k-grid 16-net solves) and 3D-BEM batched matvec (`1.42×` vs 12T CPU on 2,016 panels). Under `auto`, unavailable GPUs or runtime failures fall back safely to CPU.
+- `--threads <N>` (`0` = all logical cores, default: all logical cores).
+- `--format <text|json>` (and `--json` alias), `-q`/`--quiet`, `-v`/`--verbose` (prints device-selection diagnostics on stderr), `-V`/`--version`.
+
 ### `rustrcx extract-gds`
 
-Reads GDSII or `.gds.gz`, derives device and conductor geometry, and resolves physical connectivity. It can also compute parasitics, reduce the RC network, and export SPICE, SPEF, or an overlay.
+Reads GDSII or `.gds.gz`, derives device and conductor geometry, and resolves physical connectivity. It can also compute parasitics, reduce the RC network, and export SPICE, SPEF, or an overlay. When `--check-frequency-range` is passed and admittance error exceeds `--check-max-relative-error`, `extract-gds` exits non-zero.
 
 ```sh
-rustrcx extract-gds <GDS_PATH> \
+rustrcx [--device auto|cpu|gpu|metal|cuda] [--threads 0] [--format text|json] extract-gds <GDS_PATH> \
   --pdk <sky130A|ihp-sg13g2|gf180mcuD> \
   --corner <min|nom|max> \
   [--cell <TOP_CELL>] \

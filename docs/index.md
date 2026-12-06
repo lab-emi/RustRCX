@@ -52,9 +52,9 @@ hide:
 
     [Solvers &amp; Physics →](solvers.md)
 
-- **Native 3D FD &amp; 3D BEM**
+- **Native 3D FD &amp; 3D BEM (CPU + Apple Metal GPU)**
 
-    Built-in graded 3D layered-dielectric Finite-Volume Laplace solver (`fd3d`) and Hess-Smith rectangular-panel Boundary Element Method (`bem3d`) — zero external FasterCap or C++ FFI dependencies.
+    Built-in graded 3D layered-dielectric Finite-Volume Laplace solver (`fd3d`, **2.0×** vs 12T / **8.5×** vs 1T CPU on Apple Metal) and Hess-Smith rectangular-panel Boundary Element Method (`bem3d`, **1.42×** vs 12T CPU on Metal) with automatic `--device auto` selection and safe CPU fallback — zero external FasterCap or C++ FFI dependencies.
 
     [3D Field Solvers →](solvers.md#3-native-3d-electrostatic-field-solvers)
 
