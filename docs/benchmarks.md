@@ -31,16 +31,18 @@ All numbers below come directly from reproducible local executions on Apple M6 (
 | `ihp-sg13g2` / `rfcmim_30x15x10_full` | **6.2 ms** (5.0 MiB) | — | — | 465.8 ms (60.0 MiB) | — |
 | `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **7,613 ms** (1,099 MiB) | — | — | 44,579 ms (186 MiB) | **> 90,000 ms timeout** |
 
-### Full-Chip Routed GDSII Device Extraction (2026-12-07 Multi-Design Campaign, Apple M6 12T)
+### Full-Chip Routed GDSII Device Extraction (Same-Host Apple M6, 12T, 0% GPU)
 
-With spanning-rectangle-partitioned `RectIndex`, parallel BVH construction, and parallel Y-strip X-sweep `poly::union_rects` in `rustrcx-gds`, in-process GDSII device extraction + `RustLVS` matching scales cleanly across 88k–190k-transistor chips (**12.7×–14.2× faster** end-to-end than KLayout 0.30.13 extraction + Netgen 1.5.330 on the same host; see [Multi-Design 100×+ Receipt](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)):
+With spanning-rectangle-partitioned `RectIndex`, parallel BVH construction, and parallel Y-strip X-sweep `poly::union_rects` in `rustrcx-gds`, in-process GDSII device extraction + `RustLVS` matching scales cleanly across 88k–190k-transistor chips (**6.6×–9.9× faster** end-to-end on IHP SG13G2 than KLayout 0.30.13 `run_mode=deep` extraction + Netgen 1.5.330 on the exact same Apple M6 host, running **100% CPU / 0% GPU**; see [Apple M6 Same-Host Multi-Design Receipt](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)):
 
-| Full-Chip GDSII | PDK | Devices / Nets | RustRCX+RustLVS Total | KLayout Ext + Netgen (Same M6 Host) | End-to-End Speedup |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `ihp_sha256_core` | `ihp-sg13g2` | 87,760 / 44,414 | **2.39 s** | `34.03 s` (`26.61` KL ext + `7.42` Netgen) | **14.2×** |
-| `ihp_picorv32_top` | `ihp-sg13g2` | 152,770 / 76,988 | **5.05 s** | `64.09 s` (`49.53` KL ext + `14.56` Netgen) | **12.7×** |
-| `ihp_aes_core` | `ihp-sg13g2` | 190,032 / 95,377 | **5.83 s** | `82.18 s` (`60.93` KL ext + `21.25` Netgen) | **14.1×** |
-| `sky130_sha256_core` | `sky130A` | 89,043 / 40,070 | **2.58 s** | `4.64 s` Netgen alone (excl. Magic ext) | **1.8× vs Netgen alone** |
+| Full-Chip GDSII | PDK | Compute / GPU | Devices Matched | RustRCX+RustLVS Total | External Oracle (Same M6 Host) | End-to-End Speedup |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `ihp_sha256_core` | `ihp-sg13g2` | **CPU (0% GPU)** | 87,760 | **2.44 s** | KLayout deep ext + Netgen: `24.09 s` | **9.9×** |
+| `ihp_picorv32_top` | `ihp-sg13g2` | **CPU (0% GPU)** | 152,770 | **5.33 s** | KLayout deep ext + Netgen: `35.01 s` | **6.6×** |
+| `ihp_aes_core` | `ihp-sg13g2` | **CPU (0% GPU)** | 190,032 | **6.72 s** | KLayout deep ext + Netgen: `54.55 s` | **8.1×** |
+| `sky130_sha256_core` | `sky130A` | **CPU (0% GPU)** | 89,051 | **2.89 s** | `3.63 s` Netgen alone (Magic ext in DRC step) | **1.26× vs Netgen alone** |
+
+**GPU acceleration boundary**: All 2.5D DEF/GDS extraction and LVS device extraction above run **100% CPU (`0% GPU`)**. Large standalone 3D field solves engage the **Apple M6 Metal GPU** under `--device auto`: 16-net `3d-fd` (`112k` grid) runs in **`266.2 ms`** vs `522.0 ms` 12T CPU (**`2.0×`** vs 12T / **`8.5×`** vs 1T), and batched `3d-bem` (`2,016` panels) runs in **`133.3 ms`** vs `189.9 ms` 12T CPU (**`1.42×`**).
 
 ¹ Warmed 5-run median (`5.66–10.79 ms`, internal `3.44 ms`); first uncached launch in `results.json` recorded `228.0 ms` wall due to macOS first-exec verification. Notice that on all standard cells, **RustRCX's 3D BEM solver (13–20 ms) is 14×–74× faster than Magic's and KPEX's 2.5D engines**.
 

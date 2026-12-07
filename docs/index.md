@@ -28,8 +28,8 @@ hide:
     <span>53k-wire routed DEF track-sweepline extraction at 4T (85.5 MiB RSS · bit-exact 1/2/4T)</span>
   </div>
   <div>
-    <strong>12.7–14.2×</strong>
-    <span>Full-chip 88k–190k-FET GDS device ext + LVS in 2.39–5.83 s vs KLayout+Netgen (34–82 s)</span>
+    <strong>6.6–9.9×</strong>
+    <span>Full-chip 88k–190k-FET IHP GDS device ext + LVS in 2.44–6.72 s vs KLayout deep+Netgen (24.1–54.6 s, 0% GPU)</span>
   </div>
   <div>
     <strong>≤ 1.43%</strong>
@@ -74,9 +74,9 @@ hide:
 
 ## Verified Performance Highlights
 
-Black-box comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official foundry GDSII layouts (Apple M6, 12 cores, 32 GiB RAM); full receipts in [results.json](benchmarks/results.json):
+Black-box same-host comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official foundry GDSII layouts (Apple M6, 12 cores, 32 GiB RAM); full receipts in [results.json](benchmarks/results.json). All 2.5D DEF/GDS extraction runs **100% CPU (`0% GPU`)**; large 3D-FD (`2.0×`) & 3D-BEM (`1.42×`) solves use Apple M6 Metal GPU:
 
-| Benchmark (PDK / Cell) | RustRCX 2.5D+FVM | RustRCX 3D-BEM | Magic 8.3.703 | KPEX 0.10.0 (2.5D) | Speedup (vs Magic / KPEX) |
+| Benchmark (PDK / Cell) | RustRCX 2.5D+FVM (CPU, 0% GPU) | RustRCX 3D-BEM | Magic 8.3.703 | KPEX 0.10.0 (2.5D) | Speedup (vs Magic / KPEX) |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `ihp-sg13g2` / `sg13g2_inv_1` | **7.9 ms** (6.1 MiB) | **13.1 ms** | 280.5 ms (62.5 MiB) | 1,814.0 ms (408.3 MiB) | **35× / 229×** |
 | `ihp-sg13g2` / `sg13g2_nand2_1` | **8.8 ms** (6.3 MiB) | **17.5 ms** | 247.5 ms (62.6 MiB) | 1,724.5 ms (407.6 MiB) | **28× / 196×** |
@@ -85,7 +85,7 @@ Black-box comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official 
 | `sky130A` / `sky130_fd_sc_hd__dfxtp_1` (24 FETs) | **19.3 ms** (15.4 MiB) | — | 977.4 ms (94.1 MiB) | 2,208.2 ms (386.0 MiB) | **51× / 114×** |
 | `gf180mcuD` / `gf180mcu_fd_sc_mcu7t5v0__inv_1` | **12.4 ms** (8.2 MiB) | **16.8 ms** | 514.1 ms (76.0 MiB) | *LVS error* (1,131 ms) | **41× / —** |
 | `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **7.61 s** (314.7k R) | — | 44.58 s (hier. C) | **&gt; 90 s timeout** | **5.9× / &gt; 12×** |
-| Full-chip IHP GDS LVS ext (`sha256` / `picorv32` / `aes`, 88k–190k FETs) | **2.39 / 5.05 / 5.83 s** (incl. LVS) | — | — | KLayout ext `26.6 / 49.5 / 60.9 s` (+Netgen) | **12.7×–14.2× vs KL+Netgen** |
+| Full-chip IHP GDS LVS ext (`sha256` / `picorv32` / `aes`, 88k–190k FETs) | **2.44 / 5.33 / 6.72 s** (incl. LVS) | — | — | KLayout deep ext + Netgen `24.1 / 35.0 / 54.6 s` | **6.6×–9.9× vs KL deep+Netgen** |
 
 ## Documentation Map
 

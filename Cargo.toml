@@ -22,7 +22,7 @@ rustrcx-profile = { path = "crates/rustrcx-profile" }
 rustrcx-formats = { path = "crates/rustrcx-formats" }
 rustrcx-gds = { path = "crates/rustrcx-gds" }
 rustrcx-solver = { path = "crates/rustrcx-solver" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "7e6668c5328c332a1c5b2957c50d23065d934d53", features = ["metal"] }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed184675a2e07c61957e2b392c5c937ff0581de7", features = ["metal"] }
 clap = { version = "4.6", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 rayon = "1.12"
