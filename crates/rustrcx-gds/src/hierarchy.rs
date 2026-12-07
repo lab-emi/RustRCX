@@ -14,6 +14,7 @@ use crate::gds_reader::{
 use crate::pipeline::{GdsExtractConfig, GdsExtractionResult, finish_extraction};
 use crate::spatial::RectIndex;
 use crate::{GdsError, Result};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustrcx_core::geom::Rect;
 use rustrcx_formats::spice::{ExtractionMode, SpiceDevice, SpiceSubckt, write_spice_subckt};
@@ -22,6 +23,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Admission limits for a reachable GDS hierarchy. Shape and label counts
 /// include array repetitions. Memory admission uses a conservative estimate
@@ -44,11 +46,11 @@ impl Default for ResourceLimits {
             max_cells: 8192,
             max_input_bytes: 256 << 20,
             max_depth: 128,
-            max_instances: 2_000_000,
-            max_shapes: 4_000_000,
-            max_labels: 1_000_000,
-            max_geometry_work: 12_000_000,
-            memory_mib: 1024,
+            max_instances: 4_000_000,
+            max_shapes: 16_000_000,
+            max_labels: 2_000_000,
+            max_geometry_work: 64_000_000,
+            memory_mib: 4096,
         }
     }
 }
@@ -557,27 +559,73 @@ fn promoted_scope(
 
 fn admit_geometry(flat: &FlattenedLayout, stack: &ProcessStack, limit: usize) -> Result<()> {
     // Bound dense overlaps before the boolean engine allocates intersection
-    // rectangles. Processing one mask at a time bounds temporary index bytes.
-    let mut work = 0usize;
+    // rectangles, evaluating mask self-checks and diff/poly cross-checks in parallel.
+    let work = AtomicUsize::new(0);
     let exceeded = || GdsError::Budget("hierarchical mask interaction work".into());
-    let mut count = |rects: &[Rect], queries: &[Rect], same: bool| {
+    let count = |rects: &[Rect], queries: &[Rect], same: bool| -> Result<()> {
+        if work.load(Ordering::Relaxed) > limit || rects.is_empty() || queries.is_empty() {
+            return if work.load(Ordering::Relaxed) > limit {
+                Err(exceeded())
+            } else {
+                Ok(())
+            };
+        }
         let index = crate::bulk::index_rects(rects);
-        for (i, &rect) in queries.iter().enumerate() {
-            index.visit(rect, |j| {
-                if !same || j as usize >= i {
-                    work += 1;
+        if queries.len() >= 1024 {
+            queries
+                .par_chunks(512)
+                .enumerate()
+                .try_for_each(|(ci, chunk)| {
+                    if work.load(Ordering::Relaxed) > limit {
+                        return Err(exceeded());
+                    }
+                    let base = ci * 512;
+                    let mut local = 0usize;
+                    let mut aborted = false;
+                    for (offset, &rect) in chunk.iter().enumerate() {
+                        let i = base + offset;
+                        index.visit(rect, |j| {
+                            if !same || j as usize >= i {
+                                local += 1;
+                                if local > limit {
+                                    aborted = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+                        if aborted {
+                            return Err(exceeded());
+                        }
+                    }
+                    if work.fetch_add(local, Ordering::Relaxed) + local > limit {
+                        return Err(exceeded());
+                    }
+                    Ok(())
+                })?;
+        } else {
+            let mut local = 0usize;
+            for (i, &rect) in queries.iter().enumerate() {
+                index.visit(rect, |j| {
+                    if !same || j as usize >= i {
+                        local += 1;
+                    }
+                    local <= limit
+                });
+                if local > limit {
+                    return Err(exceeded());
                 }
-                work <= limit
-            });
-            if work > limit {
+            }
+            if work.fetch_add(local, Ordering::Relaxed) + local > limit {
                 return Err(exceeded());
             }
         }
         Ok(())
     };
-    for mask in flat.layers.values() {
-        count(mask, mask, true)?;
-    }
+    let masks: Vec<&Vec<Rect>> = flat.layers.values().collect();
+    masks
+        .par_iter()
+        .try_for_each(|mask| count(mask, mask, true))?;
     let conductors = |i: usize| {
         let conductor = &stack.conductors[i];
         conductor
@@ -587,11 +635,12 @@ fn admit_geometry(flat: &FlattenedLayout, stack: &ProcessStack, limit: usize) ->
             .filter_map(|m| flat.layers.get(m))
     };
     if let (Some(a), Some(p)) = (stack.devices.diff_layer, stack.devices.poly_layer) {
-        for active in conductors(a) {
-            for poly in conductors(p) {
-                count(active, poly, false)?;
-            }
-        }
+        let pairs: Vec<(&Vec<Rect>, &Vec<Rect>)> = conductors(a)
+            .flat_map(|active| conductors(p).map(move |poly| (active, poly)))
+            .collect();
+        pairs
+            .par_iter()
+            .try_for_each(|&(active, poly)| count(active, poly, false))?;
     }
     Ok(())
 }

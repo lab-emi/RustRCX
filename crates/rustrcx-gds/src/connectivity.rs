@@ -6,7 +6,7 @@ use crate::gds_reader::{FlattenedLayout, GdsLabel, glob_match};
 use crate::poly::{intersect_rects, subtract_rect_sets, union_rects};
 use crate::spatial::RectIndex;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustrcx_core::geom::Rect;
 use rustrcx_profile::{GdsLayerPair, ProcessStack};
 use serde::{Deserialize, Serialize};
@@ -223,19 +223,43 @@ pub fn extract_connectivity(
         })
         .collect();
 
-    // 2. Device mask derivation: split diffusion by poly gate so MOSFET S and D stay separate nets!
-    let nwell_rects = gather_gds_layers(flat, &stack.devices.nwell);
-    let p_implant_rects = gather_gds_layers(flat, &stack.devices.p_implant);
-    let n_implant_rects = gather_gds_layers(flat, &stack.devices.n_implant);
-    let hv_marker_rects = gather_gds_layers(flat, &stack.devices.hv_marker);
-    let poly_res_rects = gather_gds_layers(flat, &stack.devices.poly_res_marker);
-    let hvt_rects = gather_gds_layers(flat, &stack.devices.hvt_marker);
-    let extended_masks: BTreeMap<_, _> = stack
+    // 2. Device mask derivation: gather all device/implant/marker layers in parallel!
+    let dev_layers: [&[GdsLayerPair]; 6] = [
+        &stack.devices.nwell,
+        &stack.devices.p_implant,
+        &stack.devices.n_implant,
+        &stack.devices.hv_marker,
+        &stack.devices.poly_res_marker,
+        &stack.devices.hvt_marker,
+    ];
+    let ext_keys: Vec<GdsLayerPair> = stack
         .devices
         .extended
         .masks()
-        .filter_map(|m| flat.layers.get(&m).map(|rects| (m, union_rects(rects))))
+        .filter(|m| flat.layers.contains_key(m))
         .collect();
+    let (dev_unioned, ext_unioned) = rayon::join(
+        || {
+            dev_layers
+                .par_iter()
+                .map(|pairs| gather_gds_layers(flat, pairs))
+                .collect::<Vec<_>>()
+        },
+        || {
+            ext_keys
+                .par_iter()
+                .filter_map(|&m| flat.layers.get(&m).map(|rects| (m, union_rects(rects))))
+                .collect::<Vec<_>>()
+        },
+    );
+    let mut dev_it = dev_unioned.into_iter();
+    let nwell_rects = dev_it.next().unwrap_or_default();
+    let p_implant_rects = dev_it.next().unwrap_or_default();
+    let n_implant_rects = dev_it.next().unwrap_or_default();
+    let hv_marker_rects = dev_it.next().unwrap_or_default();
+    let poly_res_rects = dev_it.next().unwrap_or_default();
+    let hvt_rects = dev_it.next().unwrap_or_default();
+    let extended_masks: BTreeMap<_, _> = ext_unioned.into_iter().collect();
     let mut cap_domains = Vec::new();
     let mut cap_guards = Vec::new();
     if let Some(active) = stack.devices.diff_layer.filter(|&active| active < n_layers) {
@@ -407,24 +431,53 @@ pub fn extract_connectivity(
         })
         .collect();
 
-    // 5. Same-layer touching connectivity (builds both single-layer islands and net DSU).
+    // 5. Same-layer touching connectivity (collect pairs in parallel across layers & chunks).
     let mut island_dsu = Dsu::new(shapes.len());
     let mut net_dsu = Dsu::new(shapes.len());
-    for li in 0..n_layers {
-        let grid = &grids[li];
-        for &id in &shapes_by_layer[li] {
-            let r = shapes[id as usize].rect;
-            grid.visit(r, |other| {
-                if other > id {
-                    island_dsu.union(id, other);
-                    net_dsu.union(id, other);
+    let same_layer_pairs: Vec<Vec<(u32, u32)>> = (0..n_layers)
+        .into_par_iter()
+        .map(|li| {
+            let grid = &grids[li];
+            let ids = &shapes_by_layer[li];
+            if ids.len() >= 2048 {
+                ids.par_chunks(512)
+                    .flat_map_iter(|chunk| {
+                        let mut local = Vec::new();
+                        for &id in chunk {
+                            let r = shapes[id as usize].rect;
+                            grid.visit(r, |other| {
+                                if other > id {
+                                    local.push((id, other));
+                                }
+                                true
+                            });
+                        }
+                        local
+                    })
+                    .collect()
+            } else {
+                let mut local = Vec::new();
+                for &id in ids {
+                    let r = shapes[id as usize].rect;
+                    grid.visit(r, |other| {
+                        if other > id {
+                            local.push((id, other));
+                        }
+                        true
+                    });
                 }
-                true
-            });
+                local
+            }
+        })
+        .collect();
+    for pairs in same_layer_pairs {
+        for (a, b) in pairs {
+            island_dsu.union(a, b);
+            net_dsu.union(a, b);
         }
     }
 
-    // 6. Vertical connectivity across all via/contact cut layers.
+    // 6. Vertical connectivity across all via/contact cut layers (parallel across via layers & cuts).
     let collect_bipolar = stack
         .devices
         .extended
@@ -434,67 +487,104 @@ pub fn extract_connectivity(
     let mut bipolar_contacts = Vec::new();
     let mut raw_vias: Vec<ViaConnection> = Vec::new();
     let mut contacted = vec![false; shapes.len()];
-    let mut low_hits = Vec::new();
-    let mut high_hits = Vec::new();
     let inv_dbu2 = 1.0 / (flat.dbu_per_um * flat.dbu_per_um);
 
-    for (vi, via_def) in stack.vias.iter().enumerate() {
-        if via_def.upper_layer >= n_layers {
-            continue;
-        }
-        let cuts = gather_gds_layers(flat, &via_def.gds_cut);
-        if collect_bipolar
-            && stack
-                .devices
-                .diff_layer
-                .is_some_and(|diff| via_def.lower_layers.contains(&diff))
-        {
-            bipolar_contacts.extend_from_slice(&cuts);
-        }
-        for cut in cuts {
-            grids[via_def.upper_layer].query(cut, &mut high_hits);
-            high_hits.retain(|&id| shapes[id as usize].rect.overlaps(cut));
-            if high_hits.is_empty() {
-                continue;
+    let per_via_layer: Vec<(Vec<(u32, u32)>, Vec<u32>, Vec<ViaConnection>, Vec<Rect>)> = stack
+        .vias
+        .par_iter()
+        .enumerate()
+        .map(|(vi, via_def)| {
+            if via_def.upper_layer >= n_layers {
+                return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             }
-            let upper_id = high_hits[0];
-            for &extra in &high_hits[1..] {
-                net_dsu.union(upper_id, extra);
-            }
-
-            let mut found_lower: Option<u32> = None;
-            for &lo_layer in &via_def.lower_layers {
-                if lo_layer >= n_layers {
-                    continue;
-                }
-                grids[lo_layer].query(cut, &mut low_hits);
-                for &lo_id in &low_hits {
-                    if shapes[lo_id as usize].rect.overlaps(cut) {
-                        net_dsu.union(lo_id, upper_id);
-                        contacted[lo_id as usize] = true;
-                        if found_lower.is_none() {
-                            found_lower = Some(lo_id);
+            let cuts = gather_gds_layers(flat, &via_def.gds_cut);
+            let local_bipolar = if collect_bipolar
+                && stack
+                    .devices
+                    .diff_layer
+                    .is_some_and(|diff| via_def.lower_layers.contains(&diff))
+            {
+                cuts.clone()
+            } else {
+                Vec::new()
+            };
+            let process_chunk = |chunk: &[Rect]| {
+                let mut unions = Vec::new();
+                let mut hit_low = Vec::new();
+                let mut vias_out = Vec::new();
+                let mut low_hits = Vec::new();
+                let mut high_hits = Vec::new();
+                for &cut in chunk {
+                    grids[via_def.upper_layer].query(cut, &mut high_hits);
+                    high_hits.retain(|&id| shapes[id as usize].rect.overlaps(cut));
+                    if high_hits.is_empty() {
+                        continue;
+                    }
+                    let upper_id = high_hits[0];
+                    for &extra in &high_hits[1..] {
+                        unions.push((upper_id, extra));
+                    }
+                    let mut found_lower: Option<u32> = None;
+                    for &lo_layer in &via_def.lower_layers {
+                        if lo_layer >= n_layers {
+                            continue;
+                        }
+                        grids[lo_layer].query(cut, &mut low_hits);
+                        for &lo_id in &low_hits {
+                            if shapes[lo_id as usize].rect.overlaps(cut) {
+                                unions.push((lo_id, upper_id));
+                                hit_low.push(lo_id);
+                                if found_lower.is_none() {
+                                    found_lower = Some(lo_id);
+                                }
+                            }
                         }
                     }
+                    if let Some(lower_id) = found_lower {
+                        let area_um2 = cut.area_u128() as f64 * inv_dbu2;
+                        let count = if via_def.cut_area_um2 > 0.0 {
+                            (area_um2 / via_def.cut_area_um2).round().max(1.0) as u32
+                        } else {
+                            1
+                        };
+                        vias_out.push(ViaConnection {
+                            via_layer: vi,
+                            rect: cut,
+                            lower_shape: lower_id,
+                            upper_shape: upper_id,
+                            net: 0,
+                            cut_count: count,
+                        });
+                    }
                 }
-            }
-            if let Some(lower_id) = found_lower {
-                let area_um2 = cut.area_u128() as f64 * inv_dbu2;
-                let count = if via_def.cut_area_um2 > 0.0 {
-                    (area_um2 / via_def.cut_area_um2).round().max(1.0) as u32
-                } else {
-                    1
-                };
-                raw_vias.push(ViaConnection {
-                    via_layer: vi,
-                    rect: cut,
-                    lower_shape: lower_id,
-                    upper_shape: upper_id,
-                    net: 0,
-                    cut_count: count,
-                });
-            }
+                (unions, hit_low, vias_out)
+            };
+            let (unions, hit_low, vias_out) = if cuts.len() >= 1024 {
+                let batches: Vec<_> = cuts.par_chunks(512).map(process_chunk).collect();
+                let mut u_all = Vec::new();
+                let mut h_all = Vec::new();
+                let mut v_all = Vec::new();
+                for (mut u, mut h, mut v) in batches {
+                    u_all.append(&mut u);
+                    h_all.append(&mut h);
+                    v_all.append(&mut v);
+                }
+                (u_all, h_all, v_all)
+            } else {
+                process_chunk(&cuts)
+            };
+            (unions, hit_low, vias_out, local_bipolar)
+        })
+        .collect();
+    for (unions, hit_low, mut vias_out, mut bip) in per_via_layer {
+        for (a, b) in unions {
+            net_dsu.union(a, b);
         }
+        for lo_id in hit_low {
+            contacted[lo_id as usize] = true;
+        }
+        raw_vias.append(&mut vias_out);
+        bipolar_contacts.append(&mut bip);
     }
 
     // Resolve physical label sites before wells merge contacted islands.
@@ -527,8 +617,12 @@ pub fn extract_connectivity(
     );
     for (id, w) in wells.regions.iter().enumerate() {
         let mut bias: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut seen_roots: FxHashSet<u32> = FxHashSet::default();
         for &tap in &w.taps {
             let root = net_dsu.find(tap);
+            if !seen_roots.insert(root) {
+                continue;
+            }
             for label in root_labels.get(&root).into_iter().flatten() {
                 bias.insert(label.text.as_str(), root);
             }
@@ -618,16 +712,34 @@ pub fn extract_connectivity(
             .push((li, lbl.at, lbl.text.clone()));
     }
 
-    // Assign deterministic unique names to nets from labels (top labels win).
+    // Assign deterministic unique names to nets from labels.
+    // Top-level port nets are named first so an internal child-cell pin label
+    // (such as a flip-flop's "CLK" behind a CTS buffer tree) can never steal
+    // a top-level port name (such as "clk") and force a suffixed port mismatch.
+    let mut chosen_labels: Vec<(u32, bool, bool, String)> = label_hits
+        .into_iter()
+        .map(|(nid, mut lbls)| {
+            lbls.sort_by(|a, b| b.is_top.cmp(&a.is_top).then_with(|| a.text.cmp(&b.text)));
+            let chosen = lbls[0];
+            let promote_port = match port_labels {
+                PortLabelMode::Top => chosen.is_top,
+                PortLabelMode::Auto => chosen.is_top || !has_top_labels,
+            };
+            (
+                nid,
+                promote_port,
+                chosen.is_top,
+                sanitize_net_name(&chosen.text),
+            )
+        })
+        .collect();
+    chosen_labels.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let mut used_names: BTreeSet<String> = BTreeSet::new();
-    for (nid, mut lbls) in label_hits {
-        lbls.sort_by(|a, b| b.is_top.cmp(&a.is_top).then_with(|| a.text.cmp(&b.text)));
-        let chosen = lbls[0];
-        let promote_port = match port_labels {
-            PortLabelMode::Top => chosen.is_top,
-            PortLabelMode::Auto => chosen.is_top || !has_top_labels,
-        };
-        let base = sanitize_net_name(&chosen.text);
+    for (nid, promote_port, _is_top, base) in chosen_labels {
         let final_name = unique_net_name(base, nid, &mut used_names);
         nets[nid as usize].name = final_name;
         nets[nid as usize].is_port = promote_port;

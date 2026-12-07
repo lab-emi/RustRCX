@@ -135,6 +135,7 @@ pub(crate) fn extract_with_mos_cache(
             struct RawMos {
                 is_pmos: bool,
                 is_hv: bool,
+                is_hvt: bool,
                 gate_shape: u32,
                 gate_net: u32,
                 sd1_shape: u32,
@@ -152,6 +153,7 @@ pub(crate) fn extract_with_mos_cache(
             let well_index = index(&layout.nwell_rects);
             let implant_index = index(&layout.p_implant_rects);
             let hv_index = index(&layout.hv_marker_rects);
+            let hvt_index = index(&layout.hvt_rects);
             let guard_index = index(&layout.cap_guards);
             let mut raw_mos: Vec<RawMos> = Vec::with_capacity(layout.gate_rects.len());
             let mut hits = Vec::new();
@@ -287,6 +289,7 @@ pub(crate) fn extract_with_mos_cache(
                 let is_pmos = overlaps(&well_index, &layout.nwell_rects)
                     || overlaps(&implant_index, &layout.p_implant_rects);
                 let is_hv = overlaps(&hv_index, &layout.hv_marker_rects);
+                let is_hvt = overlaps(&hvt_index, &layout.hvt_rects);
                 record_match(gate, cached.is_some());
 
                 diff_finger_count[sd1_shape as usize] += 1;
@@ -295,6 +298,7 @@ pub(crate) fn extract_with_mos_cache(
                 raw_mos.push(RawMos {
                     is_pmos,
                     is_hv,
+                    is_hvt,
                     gate_shape,
                     gate_net,
                     sd1_shape,
@@ -308,11 +312,12 @@ pub(crate) fn extract_with_mos_cache(
             }
 
             for (idx, m) in raw_mos.iter().enumerate() {
-                let model = match (m.is_pmos, m.is_hv) {
-                    (false, false) => rules.nmos_lv_model.clone(),
-                    (true, false) => rules.pmos_lv_model.clone(),
-                    (false, true) => rules.nmos_hv_model.clone(),
-                    (true, true) => rules.pmos_hv_model.clone(),
+                let model = match (m.is_pmos, m.is_hv, m.is_hvt) {
+                    (false, false, _) => rules.nmos_lv_model.clone(),
+                    (true, false, true) => format!("{}_hvt", rules.pmos_lv_model),
+                    (true, false, false) => rules.pmos_lv_model.clone(),
+                    (false, true, _) => rules.nmos_hv_model.clone(),
+                    (true, true, _) => rules.pmos_hv_model.clone(),
                 };
                 let region_id = layout.wells.region(m.gate_rect, m.is_pmos);
                 let well = &layout.wells.regions[region_id];

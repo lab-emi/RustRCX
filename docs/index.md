@@ -28,8 +28,8 @@ hide:
     <span>53k-wire routed DEF track-sweepline extraction at 4T (85.5 MiB RSS · bit-exact 1/2/4T)</span>
   </div>
   <div>
-    <strong>0.388 s</strong>
-    <span>Hierarchical 30,764-MOSFET IHP SRAM extraction at 4T (118.5 MiB · 7.61 s flat FVM)</span>
+    <strong>12.7–14.2×</strong>
+    <span>Full-chip 88k–190k-FET GDS device ext + LVS in 2.39–5.83 s vs KLayout+Netgen (34–82 s)</span>
   </div>
   <div>
     <strong>≤ 1.43%</strong>
@@ -85,6 +85,7 @@ Black-box comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official 
 | `sky130A` / `sky130_fd_sc_hd__dfxtp_1` (24 FETs) | **19.3 ms** (15.4 MiB) | — | 977.4 ms (94.1 MiB) | 2,208.2 ms (386.0 MiB) | **51× / 114×** |
 | `gf180mcuD` / `gf180mcu_fd_sc_mcu7t5v0__inv_1` | **12.4 ms** (8.2 MiB) | **16.8 ms** | 514.1 ms (76.0 MiB) | *LVS error* (1,131 ms) | **41× / —** |
 | `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **7.61 s** (314.7k R) | — | 44.58 s (hier. C) | **&gt; 90 s timeout** | **5.9× / &gt; 12×** |
+| Full-chip IHP GDS LVS ext (`sha256` / `picorv32` / `aes`, 88k–190k FETs) | **2.39 / 5.05 / 5.83 s** (incl. LVS) | — | — | KLayout ext `26.6 / 49.5 / 60.9 s` (+Netgen) | **12.7×–14.2× vs KL+Netgen** |
 
 ## Documentation Map
 

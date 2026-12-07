@@ -217,11 +217,15 @@ fn union_cluster_scanline(valid: &[Rect]) -> Vec<Rect> {
 /// Compute the exact canonical disjoint union of a set of rectangles (`OR`).
 ///
 /// Uses spatial connected-component partitioning so non-overlapping shapes bypass
-/// global scanline slicing in `O(1)` while overlapping clusters solve in parallel via
-/// exact Y-sweep with `BTreeMap` active X-interval merging.
+/// Exact rectilinear union of axis-aligned rectangles.
+///
+/// Uses a parallel Y-strip X-sweep to cluster strictly overlapping rectangles
+/// without building a global BVH (falling back to `RectIndex` only for
+/// pathological all-spanning vertical stacks), then solves each multi-rect
+/// cluster in parallel via exact Y-sweep with `BTreeMap` active X-interval merging.
 #[must_use]
 pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
-    let valid: Vec<Rect> = input.iter().copied().filter(|r| r.has_area()).collect();
+    let mut valid: Vec<Rect> = input.iter().copied().filter(|r| r.has_area()).collect();
     let n = valid.len();
     if n <= 1 {
         return valid;
@@ -230,8 +234,6 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
         return union_cluster_scanline(&valid);
     }
 
-    // Group strictly-overlapping rectangles into connected components using a spatial index.
-    let grid = rect_index(&valid);
     let mut parent: Vec<usize> = (0..n).collect();
     let find = |p: &mut [usize], mut x: usize| -> usize {
         while p[x] != x {
@@ -240,20 +242,127 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
         }
         x
     };
-    for (i, &ri) in valid.iter().enumerate() {
-        grid.visit(ri, |j| {
-            let j = j as usize;
-            if j > i && ri.overlaps(valid[j]) {
-                let a = find(&mut parent, i);
-                let b = find(&mut parent, j);
-                if a != b {
-                    parent[a.max(b)] = a.min(b);
+
+    // Group strictly-overlapping rectangles into connected components.
+    let mut used_strips = false;
+    if n >= 256 {
+        valid.par_sort_unstable_by_key(|r| (r.lx, r.ly, r.ux, r.uy));
+        let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+        for &r in &valid {
+            min_y = min_y.min(r.ly);
+            max_y = max_y.max(r.uy);
+        }
+        let span_y = (i128::from(max_y) - i128::from(min_y)).max(1);
+        let num_strips = (n / 24).clamp(64, 2048);
+        let max_entries = n.saturating_mul(8);
+        let mut counts = vec![0usize; num_strips];
+        let mut total_entries = 0usize;
+        let mut overflow = false;
+        let strip_range = |r: Rect| -> (usize, usize) {
+            let s0 = (((i128::from(r.ly) - i128::from(min_y)) * num_strips as i128) / span_y)
+                .clamp(0, (num_strips - 1) as i128) as usize;
+            let s1 = (((i128::from(r.uy - 1) - i128::from(min_y)) * num_strips as i128) / span_y)
+                .clamp(s0 as i128, (num_strips - 1) as i128) as usize;
+            (s0, s1)
+        };
+        for &r in &valid {
+            let (s0, s1) = strip_range(r);
+            total_entries += s1 - s0 + 1;
+            if total_entries > max_entries {
+                overflow = true;
+                break;
+            }
+            for c in &mut counts[s0..=s1] {
+                *c += 1;
+            }
+        }
+        if !overflow {
+            used_strips = true;
+            let mut strips: Vec<Vec<usize>> = counts.into_iter().map(Vec::with_capacity).collect();
+            for (i, &r) in valid.iter().enumerate() {
+                let (s0, s1) = strip_range(r);
+                for strip in &mut strips[s0..=s1] {
+                    strip.push(i);
                 }
             }
-            true
-        });
+            let edges: Vec<Vec<(usize, usize)>> = strips
+                .par_iter()
+                .map(|strip| {
+                    let mut local = Vec::new();
+                    let m = strip.len();
+                    for a in 0..m {
+                        let i = strip[a];
+                        let ri = valid[i];
+                        for &j in &strip[a + 1..] {
+                            let rj = valid[j];
+                            if rj.lx >= ri.ux {
+                                break;
+                            }
+                            if ri.ly < rj.uy && rj.ly < ri.uy {
+                                local.push((i, j));
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect();
+            for batch in edges {
+                for (i, j) in batch {
+                    let a = find(&mut parent, i);
+                    let b = find(&mut parent, j);
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+        }
     }
-    drop(grid);
+    if !used_strips {
+        let grid = rect_index(&valid);
+        if n >= 2048 {
+            let edges: Vec<Vec<(usize, usize)>> = (0..n)
+                .into_par_iter()
+                .chunks(512)
+                .map(|chunk| {
+                    let mut local = Vec::new();
+                    for i in chunk {
+                        let ri = valid[i];
+                        grid.visit(ri, |j| {
+                            let j = j as usize;
+                            if j > i && ri.overlaps(valid[j]) {
+                                local.push((i, j));
+                            }
+                            true
+                        });
+                    }
+                    local
+                })
+                .collect();
+            for batch in edges {
+                for (i, j) in batch {
+                    let a = find(&mut parent, i);
+                    let b = find(&mut parent, j);
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+        } else {
+            for (i, &ri) in valid.iter().enumerate() {
+                grid.visit(ri, |j| {
+                    let j = j as usize;
+                    if j > i && ri.overlaps(valid[j]) {
+                        let a = find(&mut parent, i);
+                        let b = find(&mut parent, j);
+                        if a != b {
+                            parent[a.max(b)] = a.min(b);
+                        }
+                    }
+                    true
+                });
+            }
+        }
+    }
 
     // Group indices without allocating a separate vector for each singleton.
     let mut out = Vec::with_capacity(n);
@@ -272,6 +381,7 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
     if !groups.is_empty() {
         out.clear();
         let mut member_groups = groups.chunk_by(|a, b| a.0 == b.0).peekable();
+        let mut clusters: Vec<Vec<Rect>> = Vec::new();
         for (i, &r) in valid.iter().enumerate() {
             if parent[i] != i {
                 continue;
@@ -281,9 +391,22 @@ pub fn union_rects(input: &[Rect]) -> Vec<Rect> {
                 let mut cluster = Vec::with_capacity(group.len() + 1);
                 cluster.push(r);
                 cluster.extend(group.iter().map(|&(_, j)| valid[j]));
-                out.extend(union_cluster_scanline(&cluster));
+                clusters.push(cluster);
             } else {
                 out.push(r);
+            }
+        }
+        if clusters.len() >= 16 {
+            let merged: Vec<Vec<Rect>> = clusters
+                .par_iter()
+                .map(|c| union_cluster_scanline(c))
+                .collect();
+            for batch in merged {
+                out.extend(batch);
+            }
+        } else {
+            for cluster in &clusters {
+                out.extend(union_cluster_scanline(cluster));
             }
         }
     }
