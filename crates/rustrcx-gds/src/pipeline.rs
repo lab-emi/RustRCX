@@ -1,6 +1,7 @@
 //! End-to-end GDSII parasitic extraction pipeline producing connected layout,
 //! recognized devices, 2.5D/FVM distributed RC network, SPICE, SPEF, and `RustLayout` overlay.
 
+use crate::GdsError;
 use crate::Result;
 use crate::connectivity::{
     ConnectedLayout, ExclusionLayerRule, ExclusionMode, PortLabelMode, extract_connectivity,
@@ -138,6 +139,103 @@ impl GdsExtractionResult {
             resistors,
             capacitors,
         }
+    }
+
+    /// Convert the extracted design and RC network into a deterministic [`SpiceSubckt`] with
+    /// strict external-port qualification (never falling back to dumping all internal nets when
+    /// port labels are missing).
+    ///
+    /// When `expected_ports` is `Some`, every expected port must exist among the labeled external
+    /// ports of the extracted layout, and the emitted `.SUBCKT` header preserves `expected_ports`
+    /// in exact canonical order.
+    pub fn to_spice_subckt_strict(
+        &self,
+        substrate_net: &str,
+        expected_ports: Option<&[String]>,
+    ) -> Result<SpiceSubckt> {
+        let labeled_ports: Vec<String> = self
+            .layout
+            .nets
+            .iter()
+            .filter(|n| n.is_port)
+            .map(|n| n.name.clone())
+            .collect();
+        if labeled_ports.is_empty() {
+            return Err(GdsError::Invalid(format!(
+                "strict port PEX rejected for cell '{}': extracted GDS has zero labeled external ports (refusing portless fallback)",
+                self.layout.top_cell
+            )));
+        }
+
+        let mut rename_map: BTreeMap<String, String> = BTreeMap::new();
+        let ports: Vec<String> = if let Some(expected) = expected_ports {
+            if expected.is_empty() {
+                return Err(GdsError::Invalid(
+                    "strict port PEX rejected: expected_ports list must not be empty".into(),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut missing = Vec::new();
+            let mut ordered = Vec::with_capacity(expected.len());
+            for want in expected {
+                let key = want.to_ascii_lowercase();
+                if !seen.insert(key) {
+                    return Err(GdsError::Invalid(format!(
+                        "strict port PEX rejected: duplicate expected port '{want}'"
+                    )));
+                }
+                let matched = labeled_ports
+                    .iter()
+                    .find(|p| *p == want)
+                    .or_else(|| labeled_ports.iter().find(|p| p.eq_ignore_ascii_case(want)));
+                match matched {
+                    Some(found) => {
+                        if found != want {
+                            rename_map.insert(found.clone(), want.clone());
+                        }
+                        ordered.push(want.clone());
+                    }
+                    None => missing.push(want.clone()),
+                }
+            }
+            if !missing.is_empty() {
+                return Err(GdsError::Invalid(format!(
+                    "strict port PEX rejected for cell '{}': missing labeled external port(s) [{}] (found: [{}])",
+                    self.layout.top_cell,
+                    missing.join(", "),
+                    labeled_ports.join(", ")
+                )));
+            }
+            ordered
+        } else {
+            let mut sorted = labeled_ports;
+            sorted.sort();
+            sorted
+        };
+
+        let mut sub = self.to_spice_subckt(substrate_net);
+        sub.ports = ports;
+        if !rename_map.is_empty() {
+            let remap = |name: &mut String| {
+                if let Some(canon) = rename_map.get(name.as_str()) {
+                    *name = canon.clone();
+                }
+            };
+            for dev in &mut sub.devices {
+                for pin in dev.nodes_mut() {
+                    remap(pin);
+                }
+            }
+            for r in &mut sub.resistors {
+                remap(&mut r.node_a);
+                remap(&mut r.node_b);
+            }
+            for c in &mut sub.capacitors {
+                remap(&mut c.node_a);
+                remap(&mut c.node_b);
+            }
+        }
+        Ok(sub)
     }
 
     /// Build a [`ParasiticOverlay`] consumed by `RustLayout` for interactive inspection.
@@ -569,6 +667,78 @@ mod tests {
         assert!(
             c_cross > c_iso,
             "monotonicity violated: isolated={c_iso} fF, crossed={c_cross} fF"
+        );
+    }
+
+    #[test]
+    fn strict_spice_subckt_rejects_portless_layout_and_enforces_port_order() {
+        let stack = builtin_stack(PdkKind::Sky130A, Corner::Nom);
+
+        // 1. Portless GDS (no text labels) must be rejected by strict mode.
+        let mut unlabeled = GdsCell {
+            name: "unlabeled_blk".into(),
+            ..GdsCell::default()
+        };
+        unlabeled
+            .shapes
+            .entry(GdsLayerPair::new(68, 20))
+            .or_default()
+            .push(Rect::new(0, 0, 2000, 400));
+        let lib_u = parse_gds_bytes(&encode_gds_bytes(1000.0, &[unlabeled])).expect("parse");
+        let flat_u = lib_u.flatten(None, &[]).expect("flatten");
+        let res_u = extract_flattened_layout(&flat_u, &stack, &GdsExtractConfig::default());
+        let err = res_u
+            .to_spice_subckt_strict("VSS", None)
+            .expect_err("portless layout must fail strict port PEX");
+        assert!(
+            err.to_string().contains("zero labeled external ports"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Labeled GDS must preserve exact canonical port order and catch missing ports.
+        let mut labeled = GdsCell {
+            name: "labeled_blk".into(),
+            ..GdsCell::default()
+        };
+        labeled
+            .shapes
+            .entry(GdsLayerPair::new(68, 20))
+            .or_default()
+            .push(Rect::new(0, 0, 2000, 400));
+        labeled
+            .shapes
+            .entry(GdsLayerPair::new(69, 20))
+            .or_default()
+            .push(Rect::new(0, 2000, 2000, 2400));
+        labeled.labels.push(GdsLabel {
+            layer: GdsLayerPair::new(68, 5),
+            at: [500, 200],
+            text: "out_p".into(),
+            is_top: true,
+        });
+        labeled.labels.push(GdsLabel {
+            layer: GdsLayerPair::new(69, 5),
+            at: [500, 2200],
+            text: "IN_A".into(),
+            is_top: true,
+        });
+        let lib_l = parse_gds_bytes(&encode_gds_bytes(1000.0, &[labeled])).expect("parse");
+        let flat_l = lib_l.flatten(None, &[]).expect("flatten");
+        let res_l = extract_flattened_layout(&flat_l, &stack, &GdsExtractConfig::default());
+
+        let expected = vec!["OUT_P".to_string(), "IN_A".to_string()];
+        let sub = res_l
+            .to_spice_subckt_strict("VSS", Some(&expected))
+            .expect("strict port order");
+        assert_eq!(sub.ports, expected);
+
+        let missing = vec!["IN_A".to_string(), "CLK".to_string()];
+        let miss_err = res_l
+            .to_spice_subckt_strict("VSS", Some(&missing))
+            .expect_err("missing expected port must fail");
+        assert!(
+            miss_err.to_string().contains("CLK"),
+            "unexpected missing-port error: {miss_err}"
         );
     }
 }

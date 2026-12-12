@@ -314,9 +314,16 @@ pub fn write_spice_subckt<W: Write>(subckt: &SpiceSubckt, mut writer: W) -> io::
                     nf,
                     m,
                 } => {
+                    // IHP SG13G2 MOSFET subcircuits (`sg13_lv_nmos`, `sg13_hv_pmos`, …) declare
+                    // finger count as `ng=` rather than `nf=` in `sg13g2_mos*_mod.lib`.
+                    let finger_param = if model.starts_with("sg13_") {
+                        "ng"
+                    } else {
+                        "nf"
+                    };
                     writeln!(
                         writer,
-                        "X{name} {drain} {gate} {source} {bulk} {model} w={w_um:.6}u l={l_um:.6}u as={as_um2:.6}p ad={ad_um2:.6}p ps={ps_um:.6}u pd={pd_um:.6}u nf={nf} m={m}"
+                        "X{name} {drain} {gate} {source} {bulk} {model} w={w_um:.6}u l={l_um:.6}u as={as_um2:.6}p ad={ad_um2:.6}p ps={ps_um:.6}u pd={pd_um:.6}u {finger_param}={nf} m={m}"
                     )?;
                 }
                 SpiceDevice::Capacitor {

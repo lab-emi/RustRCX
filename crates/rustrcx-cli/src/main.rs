@@ -213,6 +213,12 @@ struct ExtractGdsArgs {
     /// Output `RustLayout` parasitic overlay JSON (`rustrcx.overlay.v1`) path.
     #[arg(long)]
     out_overlay: Option<PathBuf>,
+    /// Refuse portless SPICE fallback when no labeled external ports are found in the GDS.
+    #[arg(long)]
+    strict_ports: bool,
+    /// Comma-separated canonical external port list for strict `.SUBCKT` terminal ordering.
+    #[arg(long)]
+    expected_ports: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -435,6 +441,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 out_spice,
                 out_spef,
                 out_overlay,
+                strict_ports,
+                expected_ports,
             } = *args;
             let started = Instant::now();
             let pdk_kind = PdkKind::parse(&pdk).ok_or_else(|| {
@@ -599,11 +607,26 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 };
 
             if let Some(sp) = &out_spice {
-                let out = BufWriter::new(File::create(sp)?);
+                let parsed_expected_ports: Option<Vec<String>> =
+                    expected_ports.as_deref().map(|s| {
+                        s.split(',')
+                            .map(|tok| tok.trim().to_string())
+                            .filter(|tok| !tok.is_empty())
+                            .collect()
+                    });
                 if let Some(h) = &hierarchy {
+                    let out = BufWriter::new(File::create(sp)?);
                     h.write_spice(out)?;
                 } else {
-                    let sub = result.to_spice_subckt(&stack.default_substrate_net);
+                    let sub = if strict_ports || parsed_expected_ports.is_some() {
+                        result.to_spice_subckt_strict(
+                            &stack.default_substrate_net,
+                            parsed_expected_ports.as_deref(),
+                        )?
+                    } else {
+                        result.to_spice_subckt(&stack.default_substrate_net)
+                    };
+                    let out = BufWriter::new(File::create(sp)?);
                     write_spice_subckt(&sub, out)?;
                 }
             }
