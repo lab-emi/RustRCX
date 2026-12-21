@@ -6,15 +6,20 @@ use crate::Result;
 use crate::connectivity::{
     ConnectedLayout, ExclusionLayerRule, ExclusionMode, PortLabelMode, extract_connectivity,
 };
-use crate::devices::{ExtractedDevices, extract_devices};
+use crate::devices::{DeviceTerminal, ExtractedDevices, extract_devices};
 use crate::fvm_res::{ExtractedRcNetwork, build_distributed_rc_network};
-use crate::gds_reader::{CutRule, FlattenedLayout, read_gds_file};
+use crate::gds_reader::{CutInstance, CutRule, FlattenedLayout, read_gds_file};
 use crate::pex25d::{Cap25dResult, extract_cap_25d};
+use crate::spatial::RectIndex;
+use rustrcx_core::geom::Rect;
 use rustrcx_formats::overlay::{OVERLAY_SCHEMA, OverlayNetSummary, ParasiticOverlay};
 use rustrcx_formats::spef;
-use rustrcx_formats::spice::{ExtractionMode, SpiceCapacitor, SpiceResistor, SpiceSubckt};
+use rustrcx_formats::spice::{
+    ExtractionMode, SpiceCapacitor, SpiceDevice, SpiceResistor, SpiceSubckt,
+};
 use rustrcx_profile::ProcessStack;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Configuration for [`extract_gds_file`] and [`extract_flattened_layout`].
@@ -52,6 +57,36 @@ impl Default for GdsExtractConfig {
     }
 }
 
+/// One resolved boundary pin on a `--cut` blackboxed subcircuit instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutPinReport {
+    pub pin: String,
+    pub net: String,
+    pub layer: String,
+}
+
+/// Summary of one blackboxed `--cut` child instance emitted as an `X` stub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutInstanceReport {
+    pub instance: String,
+    pub cell: String,
+    pub excluded_shapes: usize,
+    pub pins: Vec<CutPinReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_pins: Vec<String>,
+}
+
+/// Report of all `--cut` blackboxed cells excluded from flattening and emitted as `X` stubs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutReport {
+    pub cut_cells: Vec<String>,
+    pub excluded_shapes: usize,
+    pub overlapping_shapes: usize,
+    pub instances: Vec<CutInstanceReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Complete output of a full-GDS extraction pass.
 #[derive(Clone, Debug)]
 pub struct GdsExtractionResult {
@@ -62,6 +97,7 @@ pub struct GdsExtractionResult {
     pub pdk: String,
     pub corner: String,
     pub engine: String,
+    pub cut_report: Option<CutReport>,
 }
 
 impl GdsExtractionResult {
@@ -174,7 +210,7 @@ impl GdsExtractionResult {
                     "strict port PEX rejected: expected_ports list must not be empty".into(),
                 ));
             }
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = BTreeSet::new();
             let mut missing = Vec::new();
             let mut ordered = Vec::with_capacity(expected.len());
             for want in expected {
@@ -435,8 +471,165 @@ pub fn extract_flattened_layout(
         &config.custom_exclusions,
         &config.exclude_nets,
     );
-    let devices = extract_devices(&layout, stack);
-    finish_extraction(layout, devices, stack, config)
+    let mut devices = extract_devices(&layout, stack);
+    let cut_report = if flat.cut_instances.is_empty() {
+        None
+    } else {
+        Some(attach_cut_subcircuits(
+            &flat.cut_instances,
+            &layout,
+            stack,
+            &mut devices,
+        ))
+    };
+    let mut res = finish_extraction(layout, devices, stack, config);
+    res.cut_report = cut_report;
+    res
+}
+
+fn natural_pin_key(name: &str) -> (&str, Option<u64>, &str) {
+    let split = name
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    let prefix = &name[..split];
+    let num = name[split..].parse::<u64>().ok();
+    (prefix, num, name)
+}
+
+fn attach_cut_subcircuits(
+    cut_instances: &[CutInstance],
+    layout: &ConnectedLayout,
+    stack: &ProcessStack,
+    devices: &mut ExtractedDevices,
+) -> CutReport {
+    let grids: Vec<RectIndex> = layout
+        .shapes_by_layer
+        .iter()
+        .map(|ids| RectIndex::new(ids.iter().map(|&id| (id, layout.shapes[id as usize].rect))))
+        .collect();
+    let mut ordered: Vec<&CutInstance> = cut_instances.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.prefix
+            .cmp(&b.prefix)
+            .then_with(|| a.cell_name.cmp(&b.cell_name))
+    });
+
+    let mut cut_cells = BTreeSet::new();
+    let mut total_excluded = 0usize;
+    let mut instances = Vec::with_capacity(ordered.len());
+    let mut warnings = Vec::new();
+    let mut hits = Vec::new();
+
+    for cut in ordered {
+        cut_cells.insert(cut.cell_name.clone());
+        total_excluded = total_excluded.saturating_add(cut.excluded_shapes);
+
+        let mut labels: Vec<_> = cut
+            .pin_labels
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .collect();
+        labels.sort_by(|a, b| {
+            let ta = a.text.trim();
+            let tb = b.text.trim();
+            natural_pin_key(ta)
+                .cmp(&natural_pin_key(tb))
+                .then_with(|| a.layer.layer.cmp(&b.layer.layer))
+                .then_with(|| a.layer.datatype.cmp(&b.layer.datatype))
+                .then_with(|| a.at.cmp(&b.at))
+        });
+
+        let mut seen_pins = BTreeSet::new();
+        let mut pin_nets = Vec::new();
+        let mut pin_reports = Vec::new();
+        let mut dangling_pins = Vec::new();
+        let device_idx = devices.devices.len();
+
+        for lbl in labels {
+            let pin_name = lbl.text.trim();
+            if !seen_pins.insert(pin_name.to_owned()) {
+                continue;
+            }
+            let pin_slot = pin_nets.len();
+            let mut matched: Option<(usize, u32, u32, Rect)> = None;
+            if let Some(li) = stack.conductor_for_label(lbl.layer)
+                && li < grids.len()
+            {
+                let pt = Rect::new(lbl.at[0], lbl.at[1], lbl.at[0], lbl.at[1]);
+                grids[li].query(pt, &mut hits);
+                if let Some(&sid) = hits.iter().min() {
+                    matched = Some((li, sid, layout.shapes[sid as usize].net, pt));
+                }
+            }
+            if let Some((li, sid, net, pt)) = matched {
+                let net_name = layout.nets[net as usize].name.clone();
+                let layer_name = stack.conductors.get(li).map_or_else(
+                    || format!("{}/{}", lbl.layer.layer, lbl.layer.datatype),
+                    |c| c.name.clone(),
+                );
+                if let Ok(pin_idx) = u8::try_from(pin_slot) {
+                    devices.terminals.push(DeviceTerminal {
+                        device_idx,
+                        pin_idx,
+                        layer: li,
+                        shape_id: sid,
+                        net,
+                        rect: pt,
+                    });
+                }
+                pin_nets.push(net_name.clone());
+                pin_reports.push(CutPinReport {
+                    pin: pin_name.to_owned(),
+                    net: net_name,
+                    layer: layer_name,
+                });
+            } else {
+                let stub_net = format!("__unconnected_{}_{}", cut.prefix, pin_name);
+                warnings.push(format!(
+                    "cut instance '{}' (cell '{}') pin '{}' does not touch any extracted conductor",
+                    cut.prefix, cut.cell_name, pin_name
+                ));
+                dangling_pins.push(pin_name.to_owned());
+                pin_nets.push(stub_net.clone());
+                pin_reports.push(CutPinReport {
+                    pin: pin_name.to_owned(),
+                    net: stub_net,
+                    layer: format!("{}/{}", lbl.layer.layer, lbl.layer.datatype),
+                });
+            }
+        }
+
+        if pin_reports.is_empty() {
+            warnings.push(format!(
+                "cut instance '{}' (cell '{}') has no pin labels",
+                cut.prefix, cut.cell_name
+            ));
+        }
+
+        devices.devices.push(SpiceDevice::Subckt {
+            name: cut.prefix.clone(),
+            pins: pin_nets,
+            cell: cut.cell_name.clone(),
+        });
+        devices.bounds.push(cut.bbox);
+
+        instances.push(CutInstanceReport {
+            instance: format!("X{}", cut.prefix),
+            cell: cut.cell_name.clone(),
+            excluded_shapes: cut.excluded_shapes,
+            pins: pin_reports,
+            dangling_pins,
+        });
+    }
+
+    CutReport {
+        cut_cells: cut_cells.into_iter().collect(),
+        excluded_shapes: total_excluded,
+        // `flatten_rec` skips descending into cut cells, so zero cut-cell shapes enter `layout.shapes`.
+        overlapping_shapes: 0,
+        instances,
+        warnings,
+    }
 }
 
 pub(crate) fn finish_extraction(
@@ -491,6 +684,7 @@ pub(crate) fn finish_extraction(
         pdk: stack.pdk.clone(),
         corner: stack.corner.as_str().into(),
         engine: "rustrcx-2.5d+fvm".into(),
+        cut_report: None,
     }
 }
 
@@ -740,5 +934,104 @@ mod tests {
             miss_err.to_string().contains("CLK"),
             "unexpected missing-port error: {miss_err}"
         );
+    }
+
+    #[test]
+    fn cut_cell_emits_subckt_stub_and_zero_overlap_report() {
+        use crate::gds_reader::{CutRule, GdsRef};
+        let stack = builtin_stack(PdkKind::IhpSg13g2, Corner::Nom);
+        // Cut cell `L_D` on TopMetal2 (134/0 drawing, 134/25 label)
+        let mut ind = GdsCell {
+            name: "L_D".into(),
+            ..GdsCell::default()
+        };
+        ind.shapes
+            .entry(GdsLayerPair::new(134, 0))
+            .or_default()
+            .extend([
+                Rect::new(0, 0, 10_000, 2_000),
+                Rect::new(0, 2_000, 2_000, 10_000),
+                Rect::new(8_000, 2_000, 10_000, 10_000),
+            ]);
+        ind.labels.extend([
+            GdsLabel {
+                layer: GdsLayerPair::new(134, 25),
+                at: [1_000, 0],
+                text: "P2".into(),
+                is_top: false,
+            },
+            GdsLabel {
+                layer: GdsLayerPair::new(134, 25),
+                at: [9_000, 0],
+                text: "P1".into(),
+                is_top: false,
+            },
+        ]);
+
+        let mut top = GdsCell {
+            name: "PA_TOP".into(),
+            ..GdsCell::default()
+        };
+        top.shapes
+            .entry(GdsLayerPair::new(134, 0))
+            .or_default()
+            .extend([
+                Rect::new(8_000, -10_000, 10_000, 0),
+                Rect::new(0, -10_000, 2_000, 0),
+            ]);
+        top.labels.extend([
+            GdsLabel {
+                layer: GdsLayerPair::new(134, 25),
+                at: [9_000, -5_000],
+                text: "RF_IN".into(),
+                is_top: true,
+            },
+            GdsLabel {
+                layer: GdsLayerPair::new(134, 25),
+                at: [1_000, -5_000],
+                text: "RF_OUT".into(),
+                is_top: true,
+            },
+        ]);
+        top.refs.push(GdsRef {
+            cell_name: "L_D".into(),
+            reflect_x: false,
+            angle_deg: 0.0,
+            origin: [0, 0],
+            array: None,
+        });
+
+        let lib = parse_gds_bytes(&encode_gds_bytes(1000.0, &[ind, top])).expect("parse");
+        let rules = vec![CutRule {
+            pattern: "L_D".into(),
+            prefix: Some("L_D".into()),
+        }];
+        let flat = lib.flatten(Some("PA_TOP"), &rules).expect("flatten");
+        let res = extract_flattened_layout(&flat, &stack, &GdsExtractConfig::default());
+        let report = res.cut_report.as_ref().expect("cut_report present");
+        assert_eq!(report.cut_cells, vec!["L_D".to_string()]);
+        assert_eq!(report.excluded_shapes, 3);
+        assert_eq!(report.overlapping_shapes, 0);
+        assert_eq!(report.instances.len(), 1);
+        assert_eq!(report.instances[0].instance, "XL_D");
+        assert!(report.warnings.is_empty());
+        assert_eq!(report.instances[0].pins[0].pin, "P1");
+        assert_eq!(report.instances[0].pins[0].net, "RF_IN");
+        assert_eq!(report.instances[0].pins[1].pin, "P2");
+        assert_eq!(report.instances[0].pins[1].net, "RF_OUT");
+        // Verify internal cut shapes did not leak into extracted layout.
+        assert_eq!(res.layout.shapes.len(), 2);
+        let sub = res.to_spice_subckt("VSS");
+        let stub = sub
+            .devices
+            .iter()
+            .find(|d| matches!(d, SpiceDevice::Subckt { cell, .. } if cell == "L_D"))
+            .expect("Subckt stub emitted");
+        if let SpiceDevice::Subckt { name, pins, .. } = stub {
+            assert_eq!(name, "L_D");
+            assert_eq!(pins.len(), 2);
+            assert!(pins[0].starts_with("RF_IN"), "got {}", pins[0]);
+            assert!(pins[1].starts_with("RF_OUT"), "got {}", pins[1]);
+        }
     }
 }

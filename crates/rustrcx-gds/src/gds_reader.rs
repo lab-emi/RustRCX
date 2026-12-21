@@ -179,6 +179,8 @@ pub struct CutInstance {
     pub prefix: String,
     pub bbox: Rect,
     pub pin_labels: Vec<GdsLabel>,
+    /// Total shapes inside this blackboxed subtree that were excluded from flattening.
+    pub excluded_shapes: usize,
 }
 
 /// Flattened physical layout of one top cell ready for connectivity & PEX.
@@ -779,6 +781,26 @@ impl GdsLibrary {
         Ok(())
     }
 
+    fn count_cell_shapes(&self, name: &str, depth: usize) -> usize {
+        if depth > MAX_HIERARCHY_DEPTH {
+            return 0;
+        }
+        let Some(cell) = self.cells.get(name) else {
+            return 0;
+        };
+        let mut total: usize = cell.shapes.values().map(Vec::len).sum();
+        for r in &cell.refs {
+            let mult = r.array.map_or(1usize, |(c, rw, _, _)| {
+                (c as usize).saturating_mul(rw as usize)
+            });
+            total = total.saturating_add(
+                self.count_cell_shapes(&r.cell_name, depth + 1)
+                    .saturating_mul(mult),
+            );
+        }
+        total
+    }
+
     fn record_cut(
         &self,
         cell_name: &str,
@@ -797,6 +819,7 @@ impl GdsLibrary {
         let bbox = self
             .cell_bbox_local(cell_name, 0)
             .map_or(Rect::new(tr.tx, tr.ty, tr.tx, tr.ty), |b| tr.apply_rect(b));
+        let excluded_shapes = self.count_cell_shapes(cell_name, 0);
         let pin_labels = self
             .cells
             .get(cell_name)
@@ -817,6 +840,7 @@ impl GdsLibrary {
             prefix,
             bbox,
             pin_labels,
+            excluded_shapes,
         });
     }
 }
@@ -910,6 +934,29 @@ pub fn encode_gds_bytes(dbu_per_um: f64, cells: &[GdsCell]) -> Vec<u8> {
                 s.push(0);
             }
             push_rec(&mut out, REC_STRING, &s);
+            push_rec(&mut out, REC_ENDEL, &[]);
+        }
+        for r in &cell.refs {
+            if r.array.is_some() {
+                continue;
+            }
+            push_rec(&mut out, REC_SREF, &[]);
+            let mut sn = r.cell_name.as_bytes().to_vec();
+            if sn.len() % 2 == 1 {
+                sn.push(0);
+            }
+            push_rec(&mut out, REC_SNAME, &sn);
+            if r.reflect_x || r.angle_deg != 0.0 {
+                let flags: u16 = if r.reflect_x { 0x8000 } else { 0 };
+                push_rec(&mut out, REC_STRANS, &flags.to_be_bytes());
+                if r.angle_deg != 0.0 {
+                    push_rec(&mut out, REC_ANGLE, &encode_real8(r.angle_deg));
+                }
+            }
+            let mut xy = Vec::with_capacity(8);
+            xy.extend_from_slice(&(r.origin[0] as i32).to_be_bytes());
+            xy.extend_from_slice(&(r.origin[1] as i32).to_be_bytes());
+            push_rec(&mut out, REC_XY, &xy);
             push_rec(&mut out, REC_ENDEL, &[]);
         }
         push_rec(&mut out, REC_ENDSTR, &[]);

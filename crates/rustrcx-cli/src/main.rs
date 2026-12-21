@@ -9,8 +9,8 @@ use rustrcx_core::local::{LocalShape, inspect_shapes};
 use rustrcx_formats::overlay::EXTRACT_REPORT_SCHEMA;
 use rustrcx_formats::spice::{ExtractionMode, write_spice_subckt};
 use rustrcx_gds::{
-    CutRule, ExclusionLayerRule, ExclusionMode, GdsError, GdsExtractConfig, HierarchicalConfig,
-    HierarchyStats, PortLabelMode, extract_flattened_layout, extract_gds_file,
+    CutReport, CutRule, ExclusionLayerRule, ExclusionMode, GdsError, GdsExtractConfig,
+    HierarchicalConfig, HierarchyStats, PortLabelMode, extract_flattened_layout, extract_gds_file,
     extract_gds_file_hierarchical, read_gds_file,
 };
 use rustrcx_profile::{
@@ -324,6 +324,8 @@ struct ExtractSummary {
     total_resistance_ohm: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     admittance_check: Option<AdmittanceCheckReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cut_report: Option<CutReport>,
 }
 
 fn parse_exclusion_layer(spec: &str) -> Result<ExclusionLayerRule, String> {
@@ -676,6 +678,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 total_coupling_ff: result.network.total_coupling_ff,
                 total_resistance_ohm: result.network.total_resistance_ohm,
                 admittance_check,
+                cut_report: result.cut_report.clone(),
             };
 
             if use_json {
