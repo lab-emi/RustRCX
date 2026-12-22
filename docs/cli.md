@@ -116,7 +116,7 @@ The DEF timing gate takes routed geometry through the production extraction IR a
 
 ### `rustrcx solve3d`
 
-Computes the full $N \times N$ 3D Maxwell capacitance matrix on any GDS cell using either the native 3D layered-dielectric finite-volume Laplace solver (`3d-fd`) or the 3D Hess-Smith BEM solver (`3d-bem`):
+Computes the full N by N 3D Maxwell capacitance matrix on any GDS cell using either the native 3D layered-dielectric finite-volume Laplace solver (`3d-fd`) or the 3D Hess-Smith BEM solver (`3d-bem`):
 
 ```sh
 rustrcx solve3d sg13g2_stdcell.gds \

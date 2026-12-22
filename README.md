@@ -15,7 +15,9 @@ Parasitic extraction, implemented in Rust. Derive RC networks from DEF or GDS an
 
 ## Scope
 
+<!-- facts:RustRCX -->
 The RC profiles depend on particular technology files. Compare source hashes before using a profile with another installation. Review error against a reference network for the same geometry and layer stack.
+<!-- /facts:RustRCX -->
 
 Check the process stack and compare representative nets with a field solver.
 
