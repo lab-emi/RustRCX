@@ -30,6 +30,13 @@ jobs:
       - name: Verify clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run the README example without a PDK
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+        run: cargo run --locked --release --bin rustrcx -- extract-gds --help
       - name: Run full workspace test suite
         run: cargo test --workspace
 
