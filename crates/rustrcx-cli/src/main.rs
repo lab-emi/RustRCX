@@ -104,7 +104,7 @@ impl Solve3dEngine {
 #[command(
     name = "rustrcx",
     version,
-    about = "Pure-Rust 2.5D/3D parasitic extraction engine (GDSII -> SPICE/SPEF/Overlay) for RustEDA",
+    about = "2.5D/3D parasitic extraction engine (GDSII -> SPICE/SPEF/Overlay) for RustEDA",
     after_help = AFTER_HELP
 )]
 struct Cli {

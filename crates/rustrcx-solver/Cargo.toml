@@ -1,6 +1,6 @@
 [package]
 name = "rustrcx-solver"
-description = "Native pure-Rust 3D layered-dielectric FD/Multigrid and 3D BEM electrostatic field solvers, TICER RC reduction, and Y(jw) admittance verification"
+description = "Native Rust 3D layered-dielectric FD/Multigrid and 3D BEM electrostatic field solvers, TICER RC reduction, and Y(jw) admittance verification"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

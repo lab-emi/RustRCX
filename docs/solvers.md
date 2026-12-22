@@ -35,7 +35,7 @@ Solves `∇ · (ε(z) ∇φ) = 0` over a grounded silicon substrate (`z = 0`) on
 
 ### 3D Boundary Element Method (`bem3d.rs`)
 
-Replaces external C++ FasterCap with a pure-Rust first-kind single-layer boundary integral solver:
+Replaces external C++ FasterCap with a Rust first-kind single-layer boundary integral solver:
 
 - Discretizes conductor faces into rectangular panels and evaluates exact analytical **Hess-Smith** potential integrals `P_ij = (1 / 4πε_eff) ∬_{S_j} dS' / ‖r_i − r'‖` plus ground-plane method of images (`z' → −z'`).
 - Solves `P σ = φ` via Jacobi-preconditioned restarted GMRES(30) and integrates panel charges to assemble the full 3D Maxwell capacitance matrix.

@@ -1,5 +1,5 @@
 site_name: RustRCX
-site_description: Clean-room, pure-Rust 2.5D and 3D parasitic extraction engine and electrostatic field solver suite for RustEDA.
+site_description: Rust, Rust 2.5D and 3D parasitic extraction engine and electrostatic field solver suite for RustEDA.
 site_url: https://lab-emi.github.io/RustRCX/
 repo_url: https://github.com/lab-emi/RustRCX
 repo_name: lab-emi/RustRCX

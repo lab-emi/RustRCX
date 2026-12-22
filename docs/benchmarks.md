@@ -1,6 +1,6 @@
 # RustRCX Benchmarks & Accuracy Verification
 
-All numbers below come directly from reproducible local executions (median of 5 timed runs after 1 warm-up for every tool) on Apple M6 (12 cores, 32 GiB RAM, macOS 27.3, `rustc 1.100.0`, 2026-12-22) captured in [benchmarks/results.json](benchmarks/results.json) via [`bench_vs_magic_kpex.py`](https://github.com/lab-emi/RustRCX/blob/main/benchmarks/bench_vs_magic_kpex.py). Both **Magic 8.3.703** and **KPEX 0.10.0** were invoked strictly as black-box CLI executables over identical official foundry GDSII files (`IHP SG13G2`, `SKY130A`, `GF180MCU D`).
+The [historical extraction record](benchmarks/results.json) preserves the selected process, tool and host details. Compare the same extraction mode and inspect failures alongside timings.
 
 ## 1. Feature Capability Matrix
 
@@ -18,7 +18,7 @@ All numbers below come directly from reproducible local executions (median of 5 
 | Exclusion markers (`ignore`/`tie`/`ports` + custom `L/D`), `--cut`, `--exclude-net` | **Yes** | Partial | Yes |
 | Interactive GPU layout overlay (`rustrcx.overlay.v1` in `RustLayout`) | **Yes** | No | RDB static export only |
 
-## 2. Wall-Clock Runtime &amp; Memory on Real Foundry Silicon (2026-12-22)
+## 2. Wall-Clock Runtime &amp; Memory on PDK Layouts (2026-12-22)
 
 | Benchmark (PDK / Cell) | RustRCX 2.5D+FVM | RustRCX 3D-BEM | RustRCX 3D-FD | Magic 8.3.703 (C-only) | KPEX 0.10.0 (2.5D RC) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -31,19 +31,6 @@ All numbers below come directly from reproducible local executions (median of 5 
 | `ihp-sg13g2` / `rfcmim` | **3.9 ms** (7.3 MiB) | — | — | 355.3 ms (58.2 MiB) | 1,851.2 ms (406.7 MiB) |
 | `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **6,181 ms** flat (1,035 MiB) | — | — | 36,277 ms (182.6 MiB) | **> 90,000 ms timeout** |
 
-### Full-Chip Routed GDSII Device Extraction (Same-Host Apple M6, 12T, 0% GPU, 2026-12-22)
-
-With spanning-rectangle-partitioned `RectIndex`, parallel BVH construction, and parallel Y-strip X-sweep `poly::union_rects` in `rustrcx-gds`, in-process GDSII device extraction + `RustLVS` matching scales cleanly across 88k–190k-transistor chips (**8.6×–10.7× faster** on the exact same IHP GDS, or `6.8×–8.7×` vs OSS GDS, than official KLayout 0.30.13 full LVS `sg13g2.lvs` `net_only=false` on Apple M6, running **100% CPU / 0% GPU**; see [Apple M6 Same-Host Multi-Design Receipt](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)):
-
-| Full-Chip GDSII | PDK | Compute / GPU | Devices Matched | RustRCX+RustLVS Total | External Oracle Same GDS (OSS GDS) | End-to-End Speedup |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| `ihp_sha256_core` | `ihp-sg13g2` | **CPU (0% GPU)** | 87,760 | **2.55 s** | Official KL full LVS: `27.3 s` (`22.2 s`) | **10.7×** (`8.7×`) |
-| `ihp_picorv32_top` | `ihp-sg13g2` | **CPU (0% GPU)** | 152,770 | **5.11 s** | Official KL full LVS: `46.1 s` (`34.7 s`) | **9.0×** (`6.8×`) |
-| `ihp_aes_core` | `ihp-sg13g2` | **CPU (0% GPU)** | 190,032 | **6.38 s** | Official KL full LVS: `55.0 s` (`49.7 s`) | **8.6×** (`7.8×`) |
-| `sky130_sha256_core` | `sky130A` | **CPU (0% GPU)** | 89,043 | **2.51 s** | `4.49 s` Netgen alone (Magic ext in DRC step) | **1.79× vs Netgen alone** |
-
-**GPU acceleration boundary**: All 2.5D DEF/GDS extraction and LVS device extraction above run **100% CPU (`0% GPU`)**. Large standalone 3D field solves (`3d-fd` and `3d-bem`) can engage the **Apple M6 Metal GPU** under `--device auto`.
-
 ### Key Notes &amp; Fairness Observations
 
 - **SRAM memory &amp; scope asymmetry**: On the 30,764-MOSFET SRAM macro `RM_IHPSG13_2P_64x22_c2`, Magic extracted hierarchically without `extresist` (`182.6 MiB` RSS, `36.28 s`), whereas RustRCX flattened all 212,878 shapes, recognized all **30,764 MOSFETs**, and solved full distributed 2D FVM sheet resistance (313,724 resistors) in **`6.18 s`** (`1,035 MiB` RSS). Separately, hierarchical **device-only** extraction (`--hierarchical` in `real_ihp_sram_gate`, without parasitic C/R) completes in **`0.173 s` @ 4T (`159.0 MiB` RSS)**. KPEX `--2.5D` timed out past the 90 s limit.
@@ -52,7 +39,7 @@ With spanning-rectangle-partitioned `RectIndex`, parallel BVH construction, and 
 
 ## 3. Device & Parasitic Accuracy Verification
 
-### Real Foundry Silicon Capacitance & Device Parity
+### PDK Layouts Capacitance & Device Parity
 
 | Benchmark | Devices (RCX / Magic / KPEX) | RustRCX 2.5D `C_tot` | Magic 8.3.703 `C_tot` | KPEX 2.5D `C_tot` | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -69,7 +56,7 @@ With spanning-rectangle-partitioned `RectIndex`, parallel BVH construction, and 
 | Physics Verification Test | Reference Ground Truth | Measured Result |
 | --- | --- | --- |
 | 3D-FD 2-layer stacked dielectric parallel plate | Analytical `C = ε₀ A / (d₁/ε₁ + d₂/ε₂)` | **`< 1e-6` relative error** |
-| 3D-FD Maxwell symmetry on real silicon `sg13g2_inv_1` (`70×48×40`) | `C_ij = C_ji` | **`7.96e-8 fF` max asymmetry** |
+| 3D-FD Maxwell symmetry on a library cell `sg13g2_inv_1` (`70×48×40`) | `C_ij = C_ji` | **`7.96e-8 fF` max asymmetry** |
 | 3D-BEM free-space unit cube | Classical benchmark `C / (4πε₀ a) = 0.660678` | **`< 2%` relative error** |
 | 2D FVM 90° L-bend metal trace | Analytical corner factor (`~8.36 sq` incl. pads) | **Within exact theoretical band (`7.8–9.0 sq`)** |
 | TICER RC reduction + `Y(jω)` sweep (`1 MHz–10 GHz`) | Exact complex port admittance `Y_orig(jω)` | **`≤ 1.0%` relative Frobenius error** |

@@ -1,6 +1,6 @@
 # RustRCX Architecture
 
-`RustRCX` is a clean-room, pure-Rust (`edition = "2024"`, `rust-version = "1.100"`, `#![deny(unsafe_code)]`) parasitic extraction and electromagnetic field-solver suite shared across `RustEDA`, `RustROAD`, and `RustLayout`.
+`RustRCX` is a Rust (`edition = "2024"`, `rust-version = "1.100"`, `#![deny(unsafe_code)]`) parasitic extraction and electromagnetic field-solver suite shared across `RustEDA`, `RustROAD`, and `RustLayout`.
 
 ## Crate Topology
 
@@ -45,7 +45,7 @@
 
 ### 1. Exact Integer-DBU Geometry & Connectivity (`rustrcx-gds`)
 
-- **GDSII Reader & Flattener**: Pure-Rust `.gds` / `.gds.gz` parser with exact `D4` transforms, bounded `AREF` expansion, DAG cycle detection, and hierarchical blackboxing (`--cut CELL[=PREFIX]`).
+- **GDSII Reader & Flattener**: Rust `.gds` / `.gds.gz` parser with exact `D4` transforms, bounded `AREF` expansion, DAG cycle detection, and hierarchical blackboxing (`--cut CELL[=PREFIX]`).
 - **Connected-Component Boolean Algebra** uses a rectangle bounding-volume hierarchy to find potentially touching shapes. Independent components are partitioned by exact integer scanlines.
 - **Exposed Boundary-Edge Extraction**: Cancels internal abutting seams between co-net rectangles so perimeter, fringe, and sidewall capacitance never double-counts interior edges.
 - **Device Recognition**: Splits `diff \ gate` before net connectivity so MOSFET source and drain remain distinct nets, recognizing LV/HV NMOS/PMOS (exact `W`, `L`, `AS`, `AD`, `PS`, `PD`, `NF`, bulk), MIM capacitors (`XCMIM`), and poly resistors (`RPOLY`), while excluding intrinsic MOSFET gate oxide (`Cox`/`CGSO`/`CGDO`) and MIM plate overlap from extrinsic PEX double-counting.
