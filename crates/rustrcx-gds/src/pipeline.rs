@@ -10,6 +10,7 @@ use crate::devices::{DeviceTerminal, ExtractedDevices, extract_devices};
 use crate::fvm_res::{ExtractedRcNetwork, build_distributed_rc_network};
 use crate::gds_reader::{CutInstance, CutRule, FlattenedLayout, read_gds_file};
 use crate::pex25d::{Cap25dResult, extract_cap_25d};
+use crate::poly::subtract_rect_sets;
 use crate::spatial::RectIndex;
 use rustrcx_core::geom::Rect;
 use rustrcx_formats::overlay::{OVERLAY_SCHEMA, OverlayNetSummary, ParasiticOverlay};
@@ -65,6 +66,16 @@ pub struct CutPinReport {
     pub layer: String,
 }
 
+/// Extracted conductors that run inside a cut cell on one of the cell's own layers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOverlapReport {
+    pub layer: String,
+    pub shapes: usize,
+    /// Overlapping area outside the cell's pin shapes, in square database units.
+    pub area_dbu2: u64,
+    pub bbox: Rect,
+}
+
 /// Summary of one blackboxed `--cut` child instance emitted as an `X` stub.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CutInstanceReport {
@@ -74,6 +85,12 @@ pub struct CutInstanceReport {
     pub pins: Vec<CutPinReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dangling_pins: Vec<String>,
+    /// Extracted conductors on top of the cell's labelled pin shapes, in square database units.
+    /// This contact metal is part of both the extracted layout and the cell.
+    #[serde(default)]
+    pub pin_contact_dbu2: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<CutOverlapReport>,
 }
 
 /// Report of all `--cut` blackboxed cells excluded from flattening and emitted as `X` stubs.
@@ -81,6 +98,9 @@ pub struct CutInstanceReport {
 pub struct CutReport {
     pub cut_cells: Vec<String>,
     pub excluded_shapes: usize,
+    /// Extracted conductor rectangles that overlap a cut cell with positive area: inside the
+    /// bounds of the cell's conductors, on a layer the cell itself uses, and outside its labelled
+    /// pin shapes. A rectangle counts once however many cut cells it crosses.
     pub overlapping_shapes: usize,
     pub instances: Vec<CutInstanceReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -98,6 +118,32 @@ pub struct GdsExtractionResult {
     pub corner: String,
     pub engine: String,
     pub cut_report: Option<CutReport>,
+}
+
+/// External ports of a strict netlist, and the label spellings the expected names replace.
+pub(crate) struct StrictPorts {
+    ports: Vec<String>,
+    renamed: BTreeMap<String, String>,
+}
+
+impl StrictPorts {
+    pub(crate) fn apply(self, sub: &mut SpiceSubckt) {
+        sub.ports = self.ports;
+        if self.renamed.is_empty() {
+            return;
+        }
+        let devices = sub.devices.iter_mut().flat_map(SpiceDevice::nodes_mut);
+        let resistors = sub.resistors.iter_mut();
+        let capacitors = sub.capacitors.iter_mut();
+        for node in devices
+            .chain(resistors.flat_map(|r| [&mut r.node_a, &mut r.node_b]))
+            .chain(capacitors.flat_map(|c| [&mut c.node_a, &mut c.node_b]))
+        {
+            if let Some(name) = self.renamed.get(node.as_str()) {
+                node.clone_from(name);
+            }
+        }
+    }
 }
 
 impl GdsExtractionResult {
@@ -184,11 +230,22 @@ impl GdsExtractionResult {
     /// When `expected_ports` is `Some`, every expected port must exist among the labeled external
     /// ports of the extracted layout, and the emitted `.SUBCKT` header preserves `expected_ports`
     /// in exact canonical order.
+    ///
+    /// # Errors
+    /// Returns [`GdsError::Invalid`] if the layout has no labeled port, lacks an expected one, or
+    /// the expected list is empty or repeats a name.
     pub fn to_spice_subckt_strict(
         &self,
         substrate_net: &str,
         expected_ports: Option<&[String]>,
     ) -> Result<SpiceSubckt> {
+        let ports = self.strict_ports(expected_ports)?;
+        let mut sub = self.to_spice_subckt(substrate_net);
+        ports.apply(&mut sub);
+        Ok(sub)
+    }
+
+    pub(crate) fn strict_ports(&self, expected_ports: Option<&[String]>) -> Result<StrictPorts> {
         let labeled_ports: Vec<String> = self
             .layout
             .nets
@@ -203,7 +260,7 @@ impl GdsExtractionResult {
             )));
         }
 
-        let mut rename_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut renamed: BTreeMap<String, String> = BTreeMap::new();
         let ports: Vec<String> = if let Some(expected) = expected_ports {
             if expected.is_empty() {
                 return Err(GdsError::Invalid(
@@ -227,7 +284,7 @@ impl GdsExtractionResult {
                 match matched {
                     Some(found) => {
                         if found != want {
-                            rename_map.insert(found.clone(), want.clone());
+                            renamed.insert(found.clone(), want.clone());
                         }
                         ordered.push(want.clone());
                     }
@@ -248,30 +305,7 @@ impl GdsExtractionResult {
             sorted.sort();
             sorted
         };
-
-        let mut sub = self.to_spice_subckt(substrate_net);
-        sub.ports = ports;
-        if !rename_map.is_empty() {
-            let remap = |name: &mut String| {
-                if let Some(canon) = rename_map.get(name.as_str()) {
-                    *name = canon.clone();
-                }
-            };
-            for dev in &mut sub.devices {
-                for pin in dev.nodes_mut() {
-                    remap(pin);
-                }
-            }
-            for r in &mut sub.resistors {
-                remap(&mut r.node_a);
-                remap(&mut r.node_b);
-            }
-            for c in &mut sub.capacitors {
-                remap(&mut c.node_a);
-                remap(&mut c.node_b);
-            }
-        }
-        Ok(sub)
+        Ok(StrictPorts { ports, renamed })
     }
 
     /// Build a [`ParasiticOverlay`] consumed by `RustLayout` for interactive inspection.
@@ -496,6 +530,95 @@ fn natural_pin_key(name: &str) -> (&str, Option<u64>, &str) {
     (prefix, num, name)
 }
 
+/// How the extracted layout meets one cut cell.
+#[derive(Default)]
+struct CutOverlap {
+    /// Shapes on the cell's own layers that reach beyond its pins.
+    shapes: Vec<u32>,
+    layers: Vec<CutOverlapReport>,
+    pin_contact: u128,
+    /// Shapes over the cell on layers it does not use, by layer name.
+    crossing: Vec<(String, usize)>,
+}
+
+fn cut_overlap(
+    cut: &CutInstance,
+    layout: &ConnectedLayout,
+    stack: &ProcessStack,
+    grids: &[RectIndex],
+) -> CutOverlap {
+    let mut found = CutOverlap::default();
+    let conductor_bounds = |li: usize| {
+        let c = &stack.conductors[li];
+        let bounds = c.gds_drawing.iter().chain(&c.gds_pin);
+        bounds
+            .filter_map(|pair| cut.layer_bounds.get(pair))
+            .copied()
+    };
+    // Marker and fill-exclusion layers may reach far beyond the metal, so they do not count.
+    let Some(area) = (0..grids.len())
+        .flat_map(conductor_bounds)
+        .reduce(Rect::union)
+    else {
+        return found;
+    };
+    let mut hits = Vec::new();
+    for (li, grid) in grids.iter().enumerate() {
+        let c = &stack.conductors[li];
+        grid.query(area, &mut hits);
+        let inside = hits.iter().filter_map(|&id| {
+            let shape = layout.shapes[id as usize].rect;
+            shape.intersection(area).map(|part| (id, part))
+        });
+        if conductor_bounds(li).next().is_none() {
+            let count = inside.count();
+            if count > 0 {
+                found.crossing.push((c.name.clone(), count));
+            }
+            continue;
+        }
+        let labels: Vec<_> = cut
+            .pin_labels
+            .iter()
+            .filter(|l| !l.text.trim().is_empty() && stack.conductor_for_label(l.layer) == Some(li))
+            .collect();
+        let pins: Vec<Rect> = cut
+            .pin_shapes
+            .iter()
+            .filter(|(pair, _)| c.gds_pin.contains(pair) || c.gds_label.contains(pair))
+            .map(|&(_, rect)| rect)
+            .filter(|rect| labels.iter().any(|l| rect.contains_point(l.at)))
+            .collect();
+        let mut layer: Option<CutOverlapReport> = None;
+        for (id, part) in inside {
+            let near: Vec<Rect> = pins.iter().copied().filter(|p| p.overlaps(part)).collect();
+            let mut beyond = 0u128;
+            for rect in subtract_rect_sets(&[part], &near) {
+                beyond += rect.area_u128();
+                let entry = layer.get_or_insert_with(|| CutOverlapReport {
+                    layer: c.name.clone(),
+                    shapes: 0,
+                    area_dbu2: 0,
+                    bbox: rect,
+                });
+                entry.bbox = entry.bbox.union(rect);
+            }
+            found.pin_contact += part.area_u128() - beyond;
+            if let Some(entry) = layer.as_mut().filter(|_| beyond > 0) {
+                entry.shapes += 1;
+                entry.area_dbu2 = entry.area_dbu2.saturating_add(clamp_area(beyond));
+                found.shapes.push(id);
+            }
+        }
+        found.layers.extend(layer);
+    }
+    found
+}
+
+fn clamp_area(area: u128) -> u64 {
+    u64::try_from(area).unwrap_or(u64::MAX)
+}
+
 fn attach_cut_subcircuits(
     cut_instances: &[CutInstance],
     layout: &ConnectedLayout,
@@ -515,6 +638,7 @@ fn attach_cut_subcircuits(
     });
 
     let mut cut_cells = BTreeSet::new();
+    let mut overlapping = BTreeSet::new();
     let mut total_excluded = 0usize;
     let mut instances = Vec::with_capacity(ordered.len());
     let mut warnings = Vec::new();
@@ -613,20 +737,36 @@ fn attach_cut_subcircuits(
         });
         devices.bounds.push(cut.bbox);
 
+        let overlap = cut_overlap(cut, layout, stack, &grids);
+        for part in &overlap.layers {
+            warnings.push(format!(
+                "cut instance '{}' (cell '{}') overlaps {} extracted {} shape(s) outside its pins",
+                cut.prefix, cut.cell_name, part.shapes, part.layer
+            ));
+        }
+        for (layer, count) in &overlap.crossing {
+            warnings.push(format!(
+                "cut instance '{}' (cell '{}') has {count} extracted {layer} shape(s) above or below it; their coupling to the cell is not extracted",
+                cut.prefix, cut.cell_name
+            ));
+        }
+        overlapping.extend(overlap.shapes);
+
         instances.push(CutInstanceReport {
             instance: format!("X{}", cut.prefix),
             cell: cut.cell_name.clone(),
             excluded_shapes: cut.excluded_shapes,
             pins: pin_reports,
             dangling_pins,
+            pin_contact_dbu2: clamp_area(overlap.pin_contact),
+            overlaps: overlap.layers,
         });
     }
 
     CutReport {
         cut_cells: cut_cells.into_iter().collect(),
         excluded_shapes: total_excluded,
-        // `flatten_rec` skips descending into cut cells, so zero cut-cell shapes enter `layout.shapes`.
-        overlapping_shapes: 0,
+        overlapping_shapes: overlapping.len(),
         instances,
         warnings,
     }
@@ -1033,5 +1173,169 @@ mod tests {
             assert!(pins[0].starts_with("RF_IN"), "got {}", pins[0]);
             assert!(pins[1].starts_with("RF_OUT"), "got {}", pins[1]);
         }
+    }
+
+    const TM2: GdsLayerPair = GdsLayerPair::new(134, 0);
+
+    fn shapes_on(name: &str, shapes: &[(GdsLayerPair, [i64; 4])]) -> GdsCell {
+        let mut cell = GdsCell {
+            name: name.into(),
+            ..GdsCell::default()
+        };
+        for &(layer, [lx, ly, ux, uy]) in shapes {
+            let rects = cell.shapes.entry(layer).or_default();
+            rects.push(Rect::new(lx, ly, ux, uy));
+        }
+        cell
+    }
+
+    fn place(cell: &str, origin: [i64; 2], angle_deg: f64) -> crate::gds_reader::GdsRef {
+        crate::gds_reader::GdsRef {
+            cell_name: cell.into(),
+            reflect_x: false,
+            angle_deg,
+            origin,
+            array: None,
+        }
+    }
+
+    /// U-shaped TopMetal2 winding, 10 um square, with drawn pins on its two upper ends and a
+    /// fill-exclusion marker that reaches 5 um beyond the metal.
+    fn winding() -> GdsCell {
+        let pin = GdsLayerPair::new(134, 2);
+        let mut cell = shapes_on(
+            "L_D",
+            &[
+                (TM2, [0, 0, 10_000, 2_000]),
+                (TM2, [0, 2_000, 2_000, 10_000]),
+                (TM2, [8_000, 2_000, 10_000, 10_000]),
+                (pin, [0, 8_000, 2_000, 10_000]),
+                (pin, [8_000, 8_000, 10_000, 10_000]),
+                (GdsLayerPair::new(134, 23), [-5_000, -5_000, 15_000, 15_000]),
+            ],
+        );
+        for (text, x) in [("P1", 1_000), ("P2", 9_000)] {
+            cell.labels.push(GdsLabel {
+                layer: pin,
+                at: [x, 9_000],
+                text: text.into(),
+                is_top: false,
+            });
+        }
+        cell
+    }
+
+    fn cut_report(top: GdsCell, cut: GdsCell, others: Vec<GdsCell>) -> CutReport {
+        let rules = [CutRule {
+            pattern: cut.name.clone(),
+            prefix: None,
+        }];
+        let name = top.name.clone();
+        let cells = others.into_iter().chain([top, cut]);
+        let lib = crate::gds_reader::GdsLibrary {
+            dbu_per_um: 1000.0,
+            cells: cells.map(|c| (c.name.clone(), c)).collect(),
+        };
+        let stack = builtin_stack(PdkKind::IhpSg13g2, Corner::Nom);
+        let flat = lib.flatten(Some(&name), &rules).expect("flatten");
+        extract_flattened_layout(&flat, &stack, &GdsExtractConfig::default())
+            .cut_report
+            .expect("cut report")
+    }
+
+    #[test]
+    fn leads_that_stay_on_the_pins_of_a_cut_cell_do_not_overlap_it() {
+        // Each lead covers its 2 x 2 um pin and leaves upwards, also under rotation. TopMetal2
+        // over the marker margin is outside the metal of the cell.
+        let mut top = shapes_on(
+            "PA_TOP",
+            &[
+                (TM2, [0, 8_000, 2_000, 20_000]),
+                (TM2, [8_000, 8_000, 10_000, 20_000]),
+                (TM2, [11_000, 0, 14_000, 7_000]),
+                (TM2, [80_000, 0, 92_000, 2_000]),
+                (TM2, [80_000, 8_000, 92_000, 10_000]),
+            ],
+        );
+        top.refs.push(place("L_D", [0, 0], 0.0));
+        top.refs.push(place("L_D", [100_000, 0], 90.0));
+        let report = cut_report(top, winding(), Vec::new());
+        assert_eq!(report.overlapping_shapes, 0);
+        assert_eq!(report.warnings, Vec::<String>::new());
+        assert_eq!(report.instances.len(), 2);
+        for instance in &report.instances {
+            assert_eq!(instance.overlaps, Vec::new());
+            assert_eq!(instance.pin_contact_dbu2, 2 * 2_000 * 2_000);
+        }
+    }
+
+    #[test]
+    fn extracted_metal_inside_a_cut_cell_is_counted_once_per_shape() {
+        let leads = [
+            (TM2, [0, 8_000, 2_000, 20_000]),
+            (TM2, [8_000, 8_000, 10_000, 20_000]),
+        ];
+        let one = |shapes: &[(GdsLayerPair, [i64; 4])]| {
+            let mut top = shapes_on("PA_TOP", shapes);
+            top.refs.push(place("L_D", [0, 0], 0.0));
+            cut_report(top, winding(), Vec::new())
+        };
+
+        // A lead that runs 500 nm past its pin.
+        let report = one(&[(TM2, [0, 7_500, 2_000, 20_000]), leads[1]]);
+        assert_eq!(report.overlapping_shapes, 1);
+        let expected = CutOverlapReport {
+            layer: "TopMetal2".into(),
+            shapes: 1,
+            area_dbu2: 2_000 * 500,
+            bbox: Rect::new(0, 7_500, 2_000, 8_000),
+        };
+        assert_eq!(report.instances[0].overlaps, [expected]);
+        assert_eq!(report.instances[0].pin_contact_dbu2, 2 * 2_000 * 2_000);
+        assert!(report.warnings[0].contains("overlaps 1 extracted TopMetal2 shape(s)"));
+
+        // Without its label a pin shape is ordinary metal: the netlist has no such pin.
+        let mut unlabelled = winding();
+        unlabelled.labels.pop();
+        let mut top = shapes_on("PA_TOP", &leads);
+        top.refs.push(place("L_D", [0, 0], 0.0));
+        assert_eq!(
+            cut_report(top, unlabelled, Vec::new()).overlapping_shapes,
+            1
+        );
+
+        // Fill in the open centre touches no metal of the cell, but the cell's model lacks it.
+        let fill = (TM2, [4_000, 4_000, 6_000, 6_000]);
+        assert_eq!(one(&[leads[0], leads[1], fill]).overlapping_shapes, 1);
+
+        // Metal1 below belongs to a layer the cell does not use: reported, not counted.
+        let below = (GdsLayerPair::new(8, 0), [-2_000, 4_000, 12_000, 4_400]);
+        let report = one(&[leads[0], leads[1], below]);
+        assert_eq!(report.overlapping_shapes, 0);
+        assert!(report.warnings[0].contains("1 extracted Metal1 shape(s) above or below it"));
+
+        // One bar across two cells is one shape that overlaps both.
+        let mut top = shapes_on("PA_TOP", &[(TM2, [4_000, 4_000, 26_000, 5_000])]);
+        top.refs.push(place("L_D", [0, 0], 0.0));
+        top.refs.push(place("L_D", [20_000, 0], 0.0));
+        let report = cut_report(top, winding(), Vec::new());
+        assert_eq!(report.overlapping_shapes, 1);
+        assert!(report.instances.iter().all(|i| i.overlaps.len() == 1));
+    }
+
+    #[test]
+    fn a_cut_cell_extends_over_every_element_of_its_arrays() {
+        let metal3 = GdsLayerPair::new(30, 0);
+        let mut cap = shapes_on("CAP", &[]);
+        let mut fingers = place("FINGER", [0, 0], 0.0);
+        fingers.array = Some((5, 1, [2_000, 0], [0, 0]));
+        cap.refs.push(fingers);
+        // The last finger spans x = 8..9 um.
+        let mut top = shapes_on("PA_TOP", &[(metal3, [8_200, 200, 8_400, 400])]);
+        top.refs.push(place("CAP", [0, 0], 0.0));
+        let finger = shapes_on("FINGER", &[(metal3, [0, 0, 1_000, 1_000])]);
+        let report = cut_report(top, cap, vec![finger]);
+        assert_eq!(report.excluded_shapes, 5);
+        assert_eq!(report.overlapping_shapes, 1);
     }
 }

@@ -39,8 +39,8 @@ pub use hierarchy::{
 };
 pub use pex25d::{Cap25dResult, extract_cap_25d};
 pub use pipeline::{
-    CutInstanceReport, CutPinReport, CutReport, GdsExtractConfig, GdsExtractionResult,
-    extract_flattened_layout, extract_gds_file,
+    CutInstanceReport, CutOverlapReport, CutPinReport, CutReport, GdsExtractConfig,
+    GdsExtractionResult, extract_flattened_layout, extract_gds_file,
 };
 pub use poly::{
     BoundaryEdge, EdgeDir, exposed_boundary_edges, intersect_rects, path_to_rects,

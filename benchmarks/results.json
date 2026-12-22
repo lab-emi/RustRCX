@@ -1,24 +1,51 @@
 {
-  "schema": "rustrcx.benchmark.v1",
-  "host": "arm64",
-  "cpu_count": 12,
+  "schema": "rustrcx.benchmark.v2",
+  "date": "2026-12-22",
+  "host": {
+    "cpu": "Apple M6",
+    "logical_cores": 12,
+    "ram_gib": 32,
+    "os": "macOS 27.3",
+    "load_average_1min": 10.64
+  },
+  "tools": {
+    "rustrcx": {
+      "version": "rustrcx 0.1.0",
+      "sha256": "c937babe762825cfbe188fc11314d70012f55e2d428017c03b9423a5d2bcc6a0"
+    },
+    "magic": {
+      "version": "8.3.703"
+    },
+    "kpex": {
+      "version": "kpex 0.10.0"
+    }
+  },
+  "method": {
+    "warm_up_runs": 1,
+    "timed_runs": 5,
+    "budget_s": 60.0,
+    "timeout_s": 90.0,
+    "wall_ms": "median of the timed runs",
+    "peak_rss_mib": "largest of the timed runs, child processes included"
+  },
   "cases": [
     {
       "name": "ihp_sg13g2_inv_1",
       "pdk": "ihp-sg13g2",
       "cell": "sg13g2_inv_1",
-      "gds": "/Users/cgao/pdks/ihp-open-pdk/3c3e3277d1e97fb9b4255e20ad86fec1d8a89f078f609274e917d1c5babb35b4/root/ihp-sg13g2/libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds": "libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds_sha256": "6ee92931ad70eeb8f79ca89fe0d4f38892d9e7e14d1a1b21bfb7118e55bf232f",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 227.96,
-        "peak_rss_mib": 6.12,
-        "internal_ms": 3.44,
-        "nets": 4,
-        "shapes": 15,
-        "devices": null,
-        "c_gnd_ff": 0.441,
-        "c_coup_ff": 0.4833,
-        "r_tot_ohm": 328.955,
+        "wall_ms": 5.2,
+        "wall_ms_runs": [
+          5.35,
+          5.16,
+          5.23,
+          5.2,
+          4.93
+        ],
+        "peak_rss_mib": 8.44,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -28,6 +55,8 @@
           "total_cap_ff": 0.9243,
           "ground_cap_ff": 0.592,
           "coupling_cap_ff": 0.3323,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "VDD": 0.4151,
             "Y": 0.3816,
@@ -40,23 +69,28 @@
             "A<->VSS": 0.1298,
             "A<->VDD": 0.1094,
             "A<->Y": 0.0729
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 2.34,
+        "device": "cpu",
+        "nets": 4,
+        "shapes": 15,
+        "mosfets": 2,
+        "c_gnd_ff": 0.441,
+        "c_coup_ff": 0.4833,
+        "r_tot_ohm": 328.955
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 7.95,
-        "peak_rss_mib": 6.23,
-        "internal_ms": 3.77,
-        "nets": 4,
-        "shapes": 15,
-        "devices": null,
-        "c_gnd_ff": 0.441,
-        "c_coup_ff": 0.4833,
-        "r_tot_ohm": 206.811,
-        "admittance_max_rel_err": 0.01,
+        "wall_ms": 5.46,
+        "wall_ms_runs": [
+          5.28,
+          5.55,
+          5.11,
+          5.74,
+          5.46
+        ],
+        "peak_rss_mib": 8.62,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -66,6 +100,8 @@
           "total_cap_ff": 0.7775,
           "ground_cap_ff": 0.4452,
           "coupling_cap_ff": 0.3323,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "VDD": 0.4151,
             "Y": 0.3816,
@@ -78,22 +114,29 @@
             "A<->VSS": 0.1298,
             "A<->VDD": 0.1094,
             "A<->Y": 0.0729
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 2.56,
+        "device": "cpu",
+        "nets": 4,
+        "shapes": 15,
+        "mosfets": 2,
+        "c_gnd_ff": 0.441,
+        "c_coup_ff": 0.4833,
+        "r_tot_ohm": 206.811,
+        "admittance_max_rel_err": 0.01
       },
       "rustrcx_3d_fd": {
         "ok": true,
-        "wall_ms": 166.44,
-        "peak_rss_mib": 19.81,
-        "internal_ms": 161.17,
-        "nets": 4,
-        "shapes": 15,
-        "devices": null,
-        "c_gnd_ff": 1.0943,
-        "c_coup_ff": 1.0568,
-        "r_tot_ohm": 328.955,
+        "wall_ms": 67.41,
+        "wall_ms_runs": [
+          64.63,
+          75.39,
+          67.41,
+          79.65,
+          65.49
+        ],
+        "peak_rss_mib": 32.31,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -103,6 +146,8 @@
           "total_cap_ff": 2.1511,
           "ground_cap_ff": 1.44,
           "coupling_cap_ff": 0.7111,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "Y": 0.8842,
             "A": 0.8474,
@@ -115,22 +160,28 @@
             "A<->Y": 0.3092,
             "VDD<->Y": 0.2071,
             "A<->VDD": 0.1948
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 62.93,
+        "device": "metal",
+        "nets": 4,
+        "shapes": 15,
+        "mosfets": 2,
+        "c_gnd_ff": 1.0943,
+        "c_coup_ff": 1.0568,
+        "r_tot_ohm": 328.955
       },
       "rustrcx_3d_bem": {
         "ok": true,
-        "wall_ms": 13.12,
-        "peak_rss_mib": 8.98,
-        "internal_ms": 8.98,
-        "nets": 4,
-        "shapes": 15,
-        "devices": null,
-        "c_gnd_ff": 1.0422,
-        "c_coup_ff": 0.7906,
-        "r_tot_ohm": 328.955,
+        "wall_ms": 9.98,
+        "wall_ms_runs": [
+          9.98,
+          10.16,
+          10.06,
+          9.83,
+          9.98
+        ],
+        "peak_rss_mib": 11.27,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -140,6 +191,8 @@
           "total_cap_ff": 1.8328,
           "ground_cap_ff": 1.2986,
           "coupling_cap_ff": 0.5342,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "Y": 0.7269,
             "VDD": 0.6653,
@@ -152,15 +205,28 @@
             "A<->Y": 0.2267,
             "VDD<->Y": 0.1697,
             "A<->VDD": 0.1378
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 6.7,
+        "device": "cpu",
+        "nets": 4,
+        "shapes": 15,
+        "mosfets": 2,
+        "c_gnd_ff": 1.0422,
+        "c_coup_ff": 0.7906,
+        "r_tot_ohm": 328.955
       },
       "magic": {
         "ok": true,
-        "wall_ms": 280.5,
-        "peak_rss_mib": 62.53,
+        "wall_ms": 200.33,
+        "wall_ms_runs": [
+          202.06,
+          212.01,
+          200.01,
+          198.45,
+          200.33
+        ],
+        "peak_rss_mib": 60.61,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -170,6 +236,8 @@
           "total_cap_ff": 0.9047,
           "ground_cap_ff": 0.5393,
           "coupling_cap_ff": 0.3654,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "Y": 0.4751,
             "VDD": 0.4309,
@@ -182,15 +250,20 @@
             "VDD<->VSS": 0.14,
             "A<->VDD": 0.1108,
             "A<->Y": 0.0745
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
+          }
         }
       },
       "kpex_25d": {
         "ok": true,
-        "wall_ms": 1814.01,
-        "peak_rss_mib": 408.33,
+        "wall_ms": 1325.02,
+        "wall_ms_runs": [
+          1341.17,
+          1330.29,
+          1325.02,
+          1318.84,
+          1305.15
+        ],
+        "peak_rss_mib": 407.08,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -200,6 +273,8 @@
           "total_cap_ff": 0.8339,
           "ground_cap_ff": 0.544,
           "coupling_cap_ff": 0.2899,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "Y": 0.3845,
             "VDD": 0.3732,
@@ -212,9 +287,7 @@
             "VDD<->Y": 0.1344,
             "A<->VDD": 0.0909,
             "A<->Y": 0.0645
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
+          }
         }
       }
     },
@@ -222,18 +295,19 @@
       "name": "ihp_sg13g2_nand2_1",
       "pdk": "ihp-sg13g2",
       "cell": "sg13g2_nand2_1",
-      "gds": "/Users/cgao/pdks/ihp-open-pdk/3c3e3277d1e97fb9b4255e20ad86fec1d8a89f078f609274e917d1c5babb35b4/root/ihp-sg13g2/libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds": "libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds_sha256": "6ee92931ad70eeb8f79ca89fe0d4f38892d9e7e14d1a1b21bfb7118e55bf232f",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 8.75,
-        "peak_rss_mib": 6.3,
-        "internal_ms": 2.64,
-        "nets": 6,
-        "shapes": 24,
-        "devices": null,
-        "c_gnd_ff": 0.6176,
-        "c_coup_ff": 1.1941,
-        "r_tot_ohm": 770.619,
+        "wall_ms": 4.99,
+        "wall_ms_runs": [
+          5.19,
+          5.07,
+          4.85,
+          4.91,
+          4.99
+        ],
+        "peak_rss_mib": 8.69,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -243,6 +317,8 @@
           "total_cap_ff": 1.8117,
           "ground_cap_ff": 0.7863,
           "coupling_cap_ff": 1.0254,
+          "net_count_in_spice": 5,
+          "pair_count_in_spice": 11,
           "net_total_ff": {
             "VDD": 0.8245,
             "Y": 0.7875,
@@ -262,23 +338,28 @@
             "A<->B": 0.0981,
             "B<->Y": 0.0948,
             "Y<->n2": 0.0287
-          },
-          "net_count_in_spice": 5,
-          "pair_count_in_spice": 11
-        }
+          }
+        },
+        "internal_ms": 2.08,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 24,
+        "mosfets": 4,
+        "c_gnd_ff": 0.6176,
+        "c_coup_ff": 1.1941,
+        "r_tot_ohm": 770.619
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 7.82,
-        "peak_rss_mib": 6.55,
-        "internal_ms": 3.48,
-        "nets": 6,
-        "shapes": 24,
-        "devices": null,
-        "c_gnd_ff": 0.6176,
-        "c_coup_ff": 1.1941,
-        "r_tot_ohm": 75281.148,
-        "admittance_max_rel_err": 0.01,
+        "wall_ms": 5.5,
+        "wall_ms_runs": [
+          5.5,
+          5.52,
+          5.4,
+          5.72,
+          5.16
+        ],
+        "peak_rss_mib": 8.86,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -288,6 +369,8 @@
           "total_cap_ff": 1.63,
           "ground_cap_ff": 0.6046,
           "coupling_cap_ff": 1.0254,
+          "net_count_in_spice": 5,
+          "pair_count_in_spice": 11,
           "net_total_ff": {
             "VDD": 0.8245,
             "Y": 0.7875,
@@ -307,22 +390,29 @@
             "A<->B": 0.0981,
             "B<->Y": 0.0948,
             "Y<->n2": 0.0287
-          },
-          "net_count_in_spice": 5,
-          "pair_count_in_spice": 11
-        }
+          }
+        },
+        "internal_ms": 2.63,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 24,
+        "mosfets": 4,
+        "c_gnd_ff": 0.6176,
+        "c_coup_ff": 1.1941,
+        "r_tot_ohm": 75281.148,
+        "admittance_max_rel_err": 0.01
       },
       "rustrcx_3d_fd": {
         "ok": true,
-        "wall_ms": 234.1,
-        "peak_rss_mib": 26.95,
-        "internal_ms": 229.63,
-        "nets": 6,
-        "shapes": 24,
-        "devices": null,
-        "c_gnd_ff": 1.3434,
-        "c_coup_ff": 1.9072,
-        "r_tot_ohm": 770.619,
+        "wall_ms": 102.87,
+        "wall_ms_runs": [
+          103.98,
+          101.67,
+          102.87,
+          100.32,
+          109.39
+        ],
+        "peak_rss_mib": 45.34,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -332,6 +422,8 @@
           "total_cap_ff": 3.2506,
           "ground_cap_ff": 1.7437,
           "coupling_cap_ff": 1.507,
+          "net_count_in_spice": 4,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "VDD": 1.3732,
             "Y": 1.2333,
@@ -349,22 +441,28 @@
             "B<->Y": 0.2239,
             "A<->VSS": 0.1893,
             "A<->B": 0.0551
-          },
-          "net_count_in_spice": 4,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 98.27,
+        "device": "metal",
+        "nets": 6,
+        "shapes": 24,
+        "mosfets": 4,
+        "c_gnd_ff": 1.3434,
+        "c_coup_ff": 1.9072,
+        "r_tot_ohm": 770.619
       },
       "rustrcx_3d_bem": {
         "ok": true,
-        "wall_ms": 17.5,
-        "peak_rss_mib": 10.8,
-        "internal_ms": 12.56,
-        "nets": 6,
-        "shapes": 24,
-        "devices": null,
-        "c_gnd_ff": 1.2906,
-        "c_coup_ff": 1.4203,
-        "r_tot_ohm": 770.619,
+        "wall_ms": 14.12,
+        "wall_ms_runs": [
+          13.6,
+          13.53,
+          14.23,
+          14.12,
+          14.25
+        ],
+        "peak_rss_mib": 13.3,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -374,6 +472,8 @@
           "total_cap_ff": 2.7109,
           "ground_cap_ff": 1.5828,
           "coupling_cap_ff": 1.128,
+          "net_count_in_spice": 4,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "VDD": 1.1363,
             "Y": 0.9845,
@@ -391,15 +491,28 @@
             "A<->VDD": 0.1636,
             "B<->VDD": 0.1625,
             "A<->B": 0.0453
-          },
-          "net_count_in_spice": 4,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 10.36,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 24,
+        "mosfets": 4,
+        "c_gnd_ff": 1.2906,
+        "c_coup_ff": 1.4203,
+        "r_tot_ohm": 770.619
       },
       "magic": {
         "ok": true,
-        "wall_ms": 247.54,
-        "peak_rss_mib": 62.61,
+        "wall_ms": 195.01,
+        "wall_ms_runs": [
+          192.51,
+          195.01,
+          195.22,
+          194.98,
+          195.04
+        ],
+        "peak_rss_mib": 60.69,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -409,6 +522,8 @@
           "total_cap_ff": 1.6229,
           "ground_cap_ff": 0.6395,
           "coupling_cap_ff": 0.9834,
+          "net_count_in_spice": 5,
+          "pair_count_in_spice": 12,
           "net_total_ff": {
             "VDD": 0.8325,
             "Y": 0.8212,
@@ -429,15 +544,20 @@
             "A<->B": 0.0358,
             "Y<->a_154_118#": 0.0148,
             "VSS<->a_154_118#": 0.0095
-          },
-          "net_count_in_spice": 5,
-          "pair_count_in_spice": 12
+          }
         }
       },
       "kpex_25d": {
         "ok": true,
-        "wall_ms": 1724.49,
-        "peak_rss_mib": 407.62,
+        "wall_ms": 1313.52,
+        "wall_ms_runs": [
+          1309.9,
+          1313.52,
+          1307.88,
+          1322.92,
+          1335.19
+        ],
+        "peak_rss_mib": 405.89,
         "spice": {
           "mosfets": 4,
           "mims": 0,
@@ -447,6 +567,8 @@
           "total_cap_ff": 1.4384,
           "ground_cap_ff": 0.6603,
           "coupling_cap_ff": 0.7781,
+          "net_count_in_spice": 5,
+          "pair_count_in_spice": 13,
           "net_total_ff": {
             "VDD": 0.6554,
             "Y": 0.6065,
@@ -468,9 +590,7 @@
             "Y<->\\$6": 0.0157,
             "VSS<->\\$6": 0.0103,
             "VDD<->\\$6": 0.0002
-          },
-          "net_count_in_spice": 5,
-          "pair_count_in_spice": 13
+          }
         }
       }
     },
@@ -478,27 +598,30 @@
       "name": "ihp_sg13g2_dfrbp_1",
       "pdk": "ihp-sg13g2",
       "cell": "sg13g2_dfrbp_1",
-      "gds": "/Users/cgao/pdks/ihp-open-pdk/3c3e3277d1e97fb9b4255e20ad86fec1d8a89f078f609274e917d1c5babb35b4/root/ihp-sg13g2/libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds": "libs.ref/sg13g2_stdcell/gds/sg13g2_stdcell.gds",
+      "gds_sha256": "6ee92931ad70eeb8f79ca89fe0d4f38892d9e7e14d1a1b21bfb7118e55bf232f",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 13.7,
-        "peak_rss_mib": 7.86,
-        "internal_ms": 7.57,
-        "nets": 22,
-        "shapes": 215,
-        "devices": null,
-        "c_gnd_ff": 5.2593,
-        "c_coup_ff": 15.1717,
-        "r_tot_ohm": 12917.977,
+        "wall_ms": 9.14,
+        "wall_ms_runs": [
+          9.14,
+          9.17,
+          9.02,
+          8.98,
+          9.45
+        ],
+        "peak_rss_mib": 10.11,
         "spice": {
           "mosfets": 34,
           "mims": 0,
-          "res_elements": 247,
-          "cap_elements": 1210,
-          "total_r_ohm": 12917.977,
+          "res_elements": 239,
+          "cap_elements": 1209,
+          "total_r_ohm": 12428.638,
           "total_cap_ff": 20.431,
           "ground_cap_ff": 7.5461,
           "coupling_cap_ff": 12.8849,
+          "net_count_in_spice": 20,
+          "pair_count_in_spice": 104,
           "net_total_ff": {
             "n4": 5.1103,
             "VDD": 4.6463,
@@ -534,31 +657,39 @@
             "RESET_B<->n9": 0.4493,
             "RESET_B<->n4": 0.4454,
             "n4<->n5": 0.4194
-          },
-          "net_count_in_spice": 20,
-          "pair_count_in_spice": 104
-        }
+          }
+        },
+        "internal_ms": 5.96,
+        "device": "cpu",
+        "nets": 22,
+        "shapes": 215,
+        "mosfets": 34,
+        "c_gnd_ff": 5.2593,
+        "c_coup_ff": 15.1717,
+        "r_tot_ohm": 12428.638
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 14.18,
-        "peak_rss_mib": 8.3,
-        "internal_ms": 8.44,
-        "nets": 22,
-        "shapes": 215,
-        "devices": null,
-        "c_gnd_ff": 5.2593,
-        "c_coup_ff": 15.1717,
-        "r_tot_ohm": 59564.605,
+        "wall_ms": 9.98,
+        "wall_ms_runs": [
+          10.38,
+          10.36,
+          9.98,
+          9.56,
+          9.25
+        ],
+        "peak_rss_mib": 10.34,
         "spice": {
           "mosfets": 34,
           "mims": 0,
-          "res_elements": 162,
-          "cap_elements": 1590,
-          "total_r_ohm": 59564.605,
+          "res_elements": 163,
+          "cap_elements": 1668,
+          "total_r_ohm": 176517.62,
           "total_cap_ff": 20.431,
           "ground_cap_ff": 7.5461,
           "coupling_cap_ff": 12.8849,
+          "net_count_in_spice": 20,
+          "pair_count_in_spice": 104,
           "net_total_ff": {
             "n4": 5.1103,
             "VDD": 4.6463,
@@ -566,7 +697,7 @@
             "n2": 3.2962,
             "n9": 2.6395,
             "n10": 2.464,
-            "n12": 2.162,
+            "n12": 2.1621,
             "n5": 1.7779,
             "n15": 1.1327,
             "n17": 1.0237,
@@ -594,15 +725,28 @@
             "RESET_B<->n9": 0.4493,
             "RESET_B<->n4": 0.4454,
             "n4<->n5": 0.4194
-          },
-          "net_count_in_spice": 20,
-          "pair_count_in_spice": 104
-        }
+          }
+        },
+        "internal_ms": 6.5,
+        "device": "cpu",
+        "nets": 22,
+        "shapes": 215,
+        "mosfets": 34,
+        "c_gnd_ff": 5.2593,
+        "c_coup_ff": 15.1717,
+        "r_tot_ohm": 176517.62
       },
       "magic": {
         "ok": true,
-        "wall_ms": 248.53,
-        "peak_rss_mib": 62.58,
+        "wall_ms": 194.75,
+        "wall_ms_runs": [
+          194.82,
+          194.75,
+          194.48,
+          194.96,
+          194.64
+        ],
+        "peak_rss_mib": 60.77,
         "spice": {
           "mosfets": 34,
           "mims": 0,
@@ -612,6 +756,8 @@
           "total_cap_ff": 16.9805,
           "ground_cap_ff": 5.2129,
           "coupling_cap_ff": 11.7676,
+          "net_count_in_spice": 21,
+          "pair_count_in_spice": 85,
           "net_total_ff": {
             "a_324_432#": 4.5734,
             "VDD": 4.3127,
@@ -647,15 +793,20 @@
             "a_324_432#<->a_741_93#": 0.3836,
             "a_298_337#<->a_324_432#": 0.3821,
             "RESET_B<->a_324_432#": 0.3798
-          },
-          "net_count_in_spice": 21,
-          "pair_count_in_spice": 85
+          }
         }
       },
       "kpex_25d": {
         "ok": true,
-        "wall_ms": 2687.25,
-        "peak_rss_mib": 408.75,
+        "wall_ms": 2044.86,
+        "wall_ms_runs": [
+          2126.86,
+          2087.77,
+          2031.59,
+          2044.86,
+          2017.64
+        ],
+        "peak_rss_mib": 407.02,
         "spice": {
           "mosfets": 34,
           "mims": 0,
@@ -665,6 +816,8 @@
           "total_cap_ff": 14.2508,
           "ground_cap_ff": 4.9186,
           "coupling_cap_ff": 9.3322,
+          "net_count_in_spice": 21,
+          "pair_count_in_spice": 94,
           "net_total_ff": {
             "VDD": 3.5325,
             "\\$2": 3.2433,
@@ -700,9 +853,7 @@
             "\\$17<->\\$2": 0.2777,
             "\\$2<->\\$4": 0.2722,
             "\\$10<->\\$2": 0.2663
-          },
-          "net_count_in_spice": 21,
-          "pair_count_in_spice": 94
+          }
         }
       }
     },
@@ -710,18 +861,19 @@
       "name": "sky130A_inv_1",
       "pdk": "sky130A",
       "cell": "sky130_fd_sc_hd__inv_1",
-      "gds": "/Users/cgao/pdks/sky130/3f30905e77ada11356a5098441448049bb2084ef83d9dcb23642006b5acd1ec2/root/ciel/sky130/versions/e7a6777d157a9d94c7ac757457b9e4309e9e9000/sky130A/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
+      "gds": "libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
+      "gds_sha256": "ac7d90842f2bfbc904b71c163f228841b764f7fbef81ea8956e14113f440bed8",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 14.16,
-        "peak_rss_mib": 13.81,
-        "internal_ms": 8.65,
-        "nets": 4,
-        "shapes": 17,
-        "devices": null,
-        "c_gnd_ff": 0.6591,
-        "c_coup_ff": 0.506,
-        "r_tot_ohm": 2215.036,
+        "wall_ms": 9.62,
+        "wall_ms_runs": [
+          9.62,
+          9.43,
+          9.42,
+          9.63,
+          9.64
+        ],
+        "peak_rss_mib": 18.12,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -731,6 +883,8 @@
           "total_cap_ff": 1.1651,
           "ground_cap_ff": 0.8432,
           "coupling_cap_ff": 0.3219,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "VPWR": 0.4835,
             "Y": 0.438,
@@ -747,23 +901,28 @@
             "A<->Y": 0.0891,
             "A<->VGND": 0.0448,
             "VGND<->VPWR": 0.0313
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 6.27,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 17,
+        "mosfets": 2,
+        "c_gnd_ff": 0.6591,
+        "c_coup_ff": 0.506,
+        "r_tot_ohm": 2215.036
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 13.59,
-        "peak_rss_mib": 13.89,
-        "internal_ms": 8.56,
-        "nets": 4,
-        "shapes": 17,
-        "devices": null,
-        "c_gnd_ff": 0.6591,
-        "c_coup_ff": 0.506,
-        "r_tot_ohm": 1438.646,
-        "admittance_max_rel_err": 0.01,
+        "wall_ms": 9.9,
+        "wall_ms_runs": [
+          9.9,
+          10.0,
+          9.82,
+          9.98,
+          9.56
+        ],
+        "peak_rss_mib": 18.23,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -773,6 +932,8 @@
           "total_cap_ff": 1.1651,
           "ground_cap_ff": 0.8432,
           "coupling_cap_ff": 0.3219,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "VPWR": 0.4835,
             "Y": 0.438,
@@ -789,22 +950,29 @@
             "A<->Y": 0.0891,
             "A<->VGND": 0.0449,
             "VGND<->VPWR": 0.0313
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 6.61,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 17,
+        "mosfets": 2,
+        "c_gnd_ff": 0.6591,
+        "c_coup_ff": 0.506,
+        "r_tot_ohm": 1438.646,
+        "admittance_max_rel_err": 0.01
       },
       "rustrcx_3d_fd": {
         "ok": true,
-        "wall_ms": 1035.18,
-        "peak_rss_mib": 42.56,
-        "internal_ms": 1030.34,
-        "nets": 4,
-        "shapes": 17,
-        "devices": null,
-        "c_gnd_ff": 0.857,
-        "c_coup_ff": 1.3029,
-        "r_tot_ohm": 2215.036,
+        "wall_ms": 211.55,
+        "wall_ms_runs": [
+          244.34,
+          204.59,
+          229.35,
+          211.55,
+          198.52
+        ],
+        "peak_rss_mib": 56.59,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -814,6 +982,8 @@
           "total_cap_ff": 2.1599,
           "ground_cap_ff": 1.2514,
           "coupling_cap_ff": 0.9085,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "A": 1.0981,
             "Y": 0.9332,
@@ -830,22 +1000,28 @@
             "A<->VSS": 0.1502,
             "VGND<->Y": 0.1453,
             "VGND<->VPWR": 0.0289
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 206.71,
+        "device": "metal",
+        "nets": 6,
+        "shapes": 17,
+        "mosfets": 2,
+        "c_gnd_ff": 0.857,
+        "c_coup_ff": 1.3029,
+        "r_tot_ohm": 2215.036
       },
       "rustrcx_3d_bem": {
         "ok": true,
-        "wall_ms": 20.07,
-        "peak_rss_mib": 16.5,
-        "internal_ms": 14.89,
-        "nets": 4,
-        "shapes": 17,
-        "devices": null,
-        "c_gnd_ff": 0.8466,
-        "c_coup_ff": 0.9161,
-        "r_tot_ohm": 2215.036,
+        "wall_ms": 14.73,
+        "wall_ms_runs": [
+          14.78,
+          14.64,
+          14.73,
+          14.4,
+          14.77
+        ],
+        "peak_rss_mib": 20.98,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -855,6 +1031,8 @@
           "total_cap_ff": 1.7627,
           "ground_cap_ff": 1.1304,
           "coupling_cap_ff": 0.6323,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 10,
           "net_total_ff": {
             "A": 0.797,
             "Y": 0.7114,
@@ -871,15 +1049,28 @@
             "VPWR<->Y": 0.1422,
             "VGND<->Y": 0.1128,
             "VGND<->VPWR": 0.0181
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 10
-        }
+          }
+        },
+        "internal_ms": 11.4,
+        "device": "cpu",
+        "nets": 6,
+        "shapes": 17,
+        "mosfets": 2,
+        "c_gnd_ff": 0.8466,
+        "c_coup_ff": 0.9161,
+        "r_tot_ohm": 2215.036
       },
       "magic": {
         "ok": true,
-        "wall_ms": 979.27,
-        "peak_rss_mib": 94.3,
+        "wall_ms": 773.35,
+        "wall_ms_runs": [
+          795.28,
+          763.0,
+          773.35,
+          763.31,
+          785.99
+        ],
+        "peak_rss_mib": 92.34,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -889,6 +1080,8 @@
           "total_cap_ff": 1.4671,
           "ground_cap_ff": 1.1297,
           "coupling_cap_ff": 0.3374,
+          "net_count_in_spice": 4,
+          "pair_count_in_spice": 15,
           "net_total_ff": {
             "VPB": 0.4658,
             "VPWR": 0.4499,
@@ -904,22 +1097,27 @@
             "VGND<->Y": 0.1035,
             "VNB<->Y": 0.0836,
             "VPB<->VPWR": 0.0603,
-            "A<->VGND": 0.0459,
             "A<->Y": 0.0459,
+            "A<->VGND": 0.0459,
             "A<->VPWR": 0.0433,
             "A<->VPB": 0.0392,
             "VGND<->VPWR": 0.0327,
             "VPB<->Y": 0.0157,
             "VGND<->VPB": 0.0116
-          },
-          "net_count_in_spice": 4,
-          "pair_count_in_spice": 15
+          }
         }
       },
       "kpex_25d": {
         "ok": true,
-        "wall_ms": 1481.77,
-        "peak_rss_mib": 385.03,
+        "wall_ms": 1106.37,
+        "wall_ms_runs": [
+          1104.04,
+          1106.37,
+          1107.89,
+          1101.39,
+          1136.22
+        ],
+        "peak_rss_mib": 383.31,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -929,6 +1127,8 @@
           "total_cap_ff": 1.1538,
           "ground_cap_ff": 0.4227,
           "coupling_cap_ff": 0.7311,
+          "net_count_in_spice": 5,
+          "pair_count_in_spice": 14,
           "net_total_ff": {
             "sky130_gnd": 0.5976,
             "VPWR": 0.4624,
@@ -951,9 +1151,7 @@
             "VGND<->VPWR": 0.0324,
             "VPB<->Y": 0.017,
             "VGND<->VPB": 0.0126
-          },
-          "net_count_in_spice": 5,
-          "pair_count_in_spice": 14
+          }
         }
       }
     },
@@ -961,27 +1159,30 @@
       "name": "sky130A_dfxtp_1",
       "pdk": "sky130A",
       "cell": "sky130_fd_sc_hd__dfxtp_1",
-      "gds": "/Users/cgao/pdks/sky130/3f30905e77ada11356a5098441448049bb2084ef83d9dcb23642006b5acd1ec2/root/ciel/sky130/versions/e7a6777d157a9d94c7ac757457b9e4309e9e9000/sky130A/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
+      "gds": "libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
+      "gds_sha256": "ac7d90842f2bfbc904b71c163f228841b764f7fbef81ea8956e14113f440bed8",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 19.27,
-        "peak_rss_mib": 15.39,
-        "internal_ms": 12.98,
-        "nets": 16,
-        "shapes": 163,
-        "devices": null,
-        "c_gnd_ff": 3.3679,
-        "c_coup_ff": 7.9756,
-        "r_tot_ohm": 57094.638,
+        "wall_ms": 14.28,
+        "wall_ms_runs": [
+          13.87,
+          14.28,
+          14.14,
+          14.42,
+          14.58
+        ],
+        "peak_rss_mib": 19.47,
         "spice": {
           "mosfets": 24,
           "mims": 0,
-          "res_elements": 182,
-          "cap_elements": 1195,
-          "total_r_ohm": 57094.638,
+          "res_elements": 180,
+          "cap_elements": 1194,
+          "total_r_ohm": 49690.271,
           "total_cap_ff": 11.3435,
           "ground_cap_ff": 4.6296,
           "coupling_cap_ff": 6.7139,
+          "net_count_in_spice": 15,
+          "pair_count_in_spice": 77,
           "net_total_ff": {
             "VPWR": 3.4371,
             "n0": 3.3275,
@@ -1016,31 +1217,39 @@
             "n3<->n9": 0.2191,
             "VGND<->n3": 0.2175,
             "VSS<->n12": 0.2056
-          },
-          "net_count_in_spice": 15,
-          "pair_count_in_spice": 77
-        }
+          }
+        },
+        "internal_ms": 10.53,
+        "device": "cpu",
+        "nets": 18,
+        "shapes": 163,
+        "mosfets": 24,
+        "c_gnd_ff": 3.3679,
+        "c_coup_ff": 7.9756,
+        "r_tot_ohm": 49690.271
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 17.76,
-        "peak_rss_mib": 15.86,
-        "internal_ms": 12.91,
-        "nets": 16,
-        "shapes": 163,
-        "devices": null,
-        "c_gnd_ff": 3.3679,
-        "c_coup_ff": 7.9756,
-        "r_tot_ohm": 112641.454,
+        "wall_ms": 14.92,
+        "wall_ms_runs": [
+          14.69,
+          14.63,
+          14.92,
+          14.99,
+          15.14
+        ],
+        "peak_rss_mib": 19.64,
         "spice": {
           "mosfets": 24,
           "mims": 0,
           "res_elements": 116,
-          "cap_elements": 1461,
-          "total_r_ohm": 112641.454,
+          "cap_elements": 1495,
+          "total_r_ohm": 112038.826,
           "total_cap_ff": 11.3435,
           "ground_cap_ff": 4.6296,
           "coupling_cap_ff": 6.7139,
+          "net_count_in_spice": 15,
+          "pair_count_in_spice": 77,
           "net_total_ff": {
             "VPWR": 3.4371,
             "n0": 3.3275,
@@ -1075,15 +1284,28 @@
             "n3<->n9": 0.2191,
             "VGND<->n3": 0.2175,
             "VSS<->n12": 0.2056
-          },
-          "net_count_in_spice": 15,
-          "pair_count_in_spice": 77
-        }
+          }
+        },
+        "internal_ms": 11.07,
+        "device": "cpu",
+        "nets": 18,
+        "shapes": 163,
+        "mosfets": 24,
+        "c_gnd_ff": 3.3679,
+        "c_coup_ff": 7.9756,
+        "r_tot_ohm": 112038.826
       },
       "magic": {
         "ok": true,
-        "wall_ms": 977.38,
-        "peak_rss_mib": 94.14,
+        "wall_ms": 774.34,
+        "wall_ms_runs": [
+          784.41,
+          774.34,
+          767.07,
+          763.32,
+          778.52
+        ],
+        "peak_rss_mib": 92.36,
         "spice": {
           "mosfets": 24,
           "mims": 0,
@@ -1093,6 +1315,8 @@
           "total_cap_ff": 10.8795,
           "ground_cap_ff": 5.154,
           "coupling_cap_ff": 5.7254,
+          "net_count_in_spice": 16,
+          "pair_count_in_spice": 80,
           "net_total_ff": {
             "a_27_47#": 2.8133,
             "VPB": 2.5889,
@@ -1128,15 +1352,20 @@
             "VGND<->a_193_47#": 0.2026,
             "VNB<->a_193_47#": 0.1893,
             "VPB<->VPWR": 0.1836
-          },
-          "net_count_in_spice": 16,
-          "pair_count_in_spice": 80
+          }
         }
       },
       "kpex_25d": {
         "ok": true,
-        "wall_ms": 2208.18,
-        "peak_rss_mib": 386.03,
+        "wall_ms": 1714.57,
+        "wall_ms_runs": [
+          1673.94,
+          1714.57,
+          1675.17,
+          1742.65,
+          1754.44
+        ],
+        "peak_rss_mib": 383.62,
         "spice": {
           "mosfets": 24,
           "mims": 0,
@@ -1146,6 +1375,8 @@
           "total_cap_ff": 9.7518,
           "ground_cap_ff": 1.8605,
           "coupling_cap_ff": 7.8914,
+          "net_count_in_spice": 17,
+          "pair_count_in_spice": 84,
           "net_total_ff": {
             "\\$4": 3.0013,
             "sky130_gnd": 2.5209,
@@ -1161,8 +1392,8 @@
             "\\$6": 0.4541,
             "Q": 0.3662,
             "\\$17": 0.015,
-            "\\$14": 0.0147,
-            "\\$18": 0.0147
+            "\\$18": 0.0147,
+            "\\$14": 0.0147
           },
           "pair_caps_ff": {
             "\\$4<->\\$5": 1.0268,
@@ -1181,9 +1412,7 @@
             "D<->\\$5": 0.1934,
             "VPWR<->\\$7": 0.1791,
             "\\$5<->sky130_gnd": 0.1771
-          },
-          "net_count_in_spice": 17,
-          "pair_count_in_spice": 84
+          }
         }
       }
     },
@@ -1191,18 +1420,19 @@
       "name": "gf180mcuD_inv_1",
       "pdk": "gf180mcuD",
       "cell": "gf180mcu_fd_sc_mcu7t5v0__inv_1",
-      "gds": "/Users/cgao/pdks/gf180mcu/ed7228f6a47790ce8d9f717d59513a0ae86a2c4e5d35bf605875e4b799dc0c09/root/share/pdk/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/gds/gf180mcu_fd_sc_mcu7t5v0.gds",
+      "gds": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/gds/gf180mcu_fd_sc_mcu7t5v0.gds",
+      "gds_sha256": "6d7ff50c68f31b81528b4466111b0acb99b916112297972e57e22a0bf5d109cc",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 12.38,
-        "peak_rss_mib": 8.2,
-        "internal_ms": 6.35,
-        "nets": 4,
-        "shapes": 12,
-        "devices": null,
-        "c_gnd_ff": 0.7202,
-        "c_coup_ff": 0.5826,
-        "r_tot_ohm": 46.206,
+        "wall_ms": 9.66,
+        "wall_ms_runs": [
+          10.07,
+          9.21,
+          8.88,
+          9.71,
+          9.66
+        ],
+        "peak_rss_mib": 10.5,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -1212,6 +1442,8 @@
           "total_cap_ff": 1.085,
           "ground_cap_ff": 0.65,
           "coupling_cap_ff": 0.4351,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "I": 0.5954,
             "VDD": 0.5427,
@@ -1224,23 +1456,28 @@
             "VSS<->ZN": 0.1548,
             "I<->ZN": 0.1401,
             "VDD<->ZN": 0.0826
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 4.81,
+        "device": "cpu",
+        "nets": 7,
+        "shapes": 12,
+        "mosfets": 2,
+        "c_gnd_ff": 0.7202,
+        "c_coup_ff": 0.5826,
+        "r_tot_ohm": 46.206
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 10.52,
-        "peak_rss_mib": 8.42,
-        "internal_ms": 5.55,
-        "nets": 4,
-        "shapes": 12,
-        "devices": null,
-        "c_gnd_ff": 0.7202,
-        "c_coup_ff": 0.5826,
-        "r_tot_ohm": 79.546,
-        "admittance_max_rel_err": 0.01,
+        "wall_ms": 8.74,
+        "wall_ms_runs": [
+          10.46,
+          8.35,
+          8.74,
+          8.93,
+          8.55
+        ],
+        "peak_rss_mib": 10.66,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -1250,6 +1487,8 @@
           "total_cap_ff": 1.0807,
           "ground_cap_ff": 0.6456,
           "coupling_cap_ff": 0.4351,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "I": 0.5954,
             "VDD": 0.5427,
@@ -1262,22 +1501,29 @@
             "VSS<->ZN": 0.1548,
             "I<->ZN": 0.1401,
             "VDD<->ZN": 0.0826
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 4.85,
+        "device": "cpu",
+        "nets": 7,
+        "shapes": 12,
+        "mosfets": 2,
+        "c_gnd_ff": 0.7202,
+        "c_coup_ff": 0.5826,
+        "r_tot_ohm": 79.546,
+        "admittance_max_rel_err": 0.01
       },
       "rustrcx_3d_fd": {
         "ok": true,
-        "wall_ms": 215.64,
-        "peak_rss_mib": 23.17,
-        "internal_ms": 210.58,
-        "nets": 4,
-        "shapes": 12,
-        "devices": null,
-        "c_gnd_ff": 1.3772,
-        "c_coup_ff": 1.1096,
-        "r_tot_ohm": 46.206,
+        "wall_ms": 88.72,
+        "wall_ms_runs": [
+          109.51,
+          89.06,
+          87.21,
+          88.43,
+          88.72
+        ],
+        "peak_rss_mib": 36.36,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -1287,6 +1533,8 @@
           "total_cap_ff": 2.1827,
           "ground_cap_ff": 1.4327,
           "coupling_cap_ff": 0.75,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "I": 1.2784,
             "ZN": 0.9221,
@@ -1299,22 +1547,28 @@
             "VSS<->ZN": 0.3436,
             "VDD<->ZN": 0.1944,
             "I<->VDD": 0.1715
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 84.21,
+        "device": "metal",
+        "nets": 7,
+        "shapes": 12,
+        "mosfets": 2,
+        "c_gnd_ff": 1.3772,
+        "c_coup_ff": 1.1096,
+        "r_tot_ohm": 46.206
       },
       "rustrcx_3d_bem": {
         "ok": true,
-        "wall_ms": 16.83,
-        "peak_rss_mib": 11.44,
-        "internal_ms": 11.67,
-        "nets": 4,
-        "shapes": 12,
-        "devices": null,
-        "c_gnd_ff": 1.3871,
-        "c_coup_ff": 0.8688,
-        "r_tot_ohm": 46.206,
+        "wall_ms": 13.8,
+        "wall_ms_runs": [
+          14.11,
+          13.84,
+          13.8,
+          13.67,
+          13.41
+        ],
+        "peak_rss_mib": 13.78,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -1324,6 +1578,8 @@
           "total_cap_ff": 1.9376,
           "ground_cap_ff": 1.3429,
           "coupling_cap_ff": 0.5947,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "I": 1.0925,
             "ZN": 0.7761,
@@ -1336,15 +1592,28 @@
             "I<->ZN": 0.303,
             "VDD<->ZN": 0.1579,
             "I<->VDD": 0.1337
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 10.05,
+        "device": "cpu",
+        "nets": 7,
+        "shapes": 12,
+        "mosfets": 2,
+        "c_gnd_ff": 1.3871,
+        "c_coup_ff": 0.8688,
+        "r_tot_ohm": 46.206
       },
       "magic": {
         "ok": true,
-        "wall_ms": 514.07,
-        "peak_rss_mib": 75.95,
+        "wall_ms": 407.27,
+        "wall_ms_runs": [
+          406.96,
+          407.27,
+          430.78,
+          409.7,
+          406.84
+        ],
+        "peak_rss_mib": 74.06,
         "spice": {
           "mosfets": 2,
           "mims": 0,
@@ -1354,6 +1623,8 @@
           "total_cap_ff": 2.4286,
           "ground_cap_ff": 2.1223,
           "coupling_cap_ff": 0.3063,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 15,
           "net_total_ff": {
             "I": 0.6361,
             "ZN": 0.4695,
@@ -1375,34 +1646,32 @@
             "VNW<->ZN": 0.0325,
             "VDD<->VSS": 0.0212,
             "VNW<->VSS": 0.0115
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 15
+          }
         }
       },
       "kpex_25d": {
         "ok": false,
-        "wall_ms": 1131.36,
-        "peak_rss_mib": 343.53,
-        "stderr_tail": "                 105  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   4  signals received\n                  60  voluntary context switches\n                3797  involuntary context switches\n          2956555857  instructions retired\n          1025272096  cycles elapsed\n            54264384  peak memory footprint"
+        "error": "exit code 1:                     `strip' for nil:NilClass in                                 \n                    Executable::execute                                         \n                    See LVS log file for details:                               \n                    ./gf180mcu_fd_sc_mcu7t5v0__gf180mcu_fd_sc_m                 \n                    cu7t5v0__inv_1/gf180mcu_fd_sc_mcu7t5v0__inv                 \n                    _1_lvs.log                                                  \n[04:00:33] INFO     Peak memory (resident set size) after the   kpex_cli.py:2103\n                    run: 84.0 MiB, largest subprocess 340.7 MiB",
+        "failed_in": "warm-up"
       }
     },
     {
       "name": "ihp_sg13g2_rfcmim",
       "pdk": "ihp-sg13g2",
       "cell": "rfcmim",
-      "gds": "/Users/cgao/pdks/ihp-open-pdk/3c3e3277d1e97fb9b4255e20ad86fec1d8a89f078f609274e917d1c5babb35b4/root/ihp-sg13g2/libs.tech/palace/workflow/rfcmim_30x15x10_full.gds",
+      "gds": "libs.tech/palace/workflow/rfcmim_30x15x10_full.gds",
+      "gds_sha256": "bd28ccc47f2be73e1ee4149bc75dfaa0975fb70ea3f78ff4e2c0909a172ff17b",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 6.16,
-        "peak_rss_mib": 4.97,
-        "internal_ms": 1.46,
-        "nets": 3,
-        "shapes": 18,
-        "devices": null,
-        "c_gnd_ff": 266.2958,
-        "c_coup_ff": 8.2935,
-        "r_tot_ohm": 0.344,
+        "wall_ms": 3.92,
+        "wall_ms_runs": [
+          3.92,
+          3.64,
+          3.71,
+          7.27,
+          5.2
+        ],
+        "peak_rss_mib": 7.31,
         "spice": {
           "mosfets": 0,
           "mims": 1,
@@ -1412,6 +1681,8 @@
           "total_cap_ff": 274.5892,
           "ground_cap_ff": 266.2958,
           "coupling_cap_ff": 8.2935,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "n0": 263.5536,
             "n1": 11.461,
@@ -1424,22 +1695,28 @@
             "VSS<->n2": 3.9593,
             "n0<->n2": 3.2953,
             "n1<->n2": 0.6135
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 0.9,
+        "device": "cpu",
+        "nets": 3,
+        "shapes": 18,
+        "mosfets": 0,
+        "c_gnd_ff": 266.2958,
+        "c_coup_ff": 8.2935,
+        "r_tot_ohm": 0.344
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 6.41,
-        "peak_rss_mib": 4.98,
-        "internal_ms": 1.25,
-        "nets": 3,
-        "shapes": 18,
-        "devices": null,
-        "c_gnd_ff": 266.2958,
-        "c_coup_ff": 8.2935,
-        "r_tot_ohm": 0.0,
+        "wall_ms": 3.56,
+        "wall_ms_runs": [
+          3.56,
+          3.57,
+          3.48,
+          3.58,
+          3.45
+        ],
+        "peak_rss_mib": 7.28,
         "spice": {
           "mosfets": 0,
           "mims": 1,
@@ -1449,6 +1726,8 @@
           "total_cap_ff": 274.5892,
           "ground_cap_ff": 266.2958,
           "coupling_cap_ff": 8.2935,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "n0": 263.5536,
             "n1": 11.461,
@@ -1461,15 +1740,28 @@
             "VSS<->n2": 3.9593,
             "n0<->n2": 3.2953,
             "n1<->n2": 0.6135
-          },
-          "net_count_in_spice": 3,
-          "pair_count_in_spice": 6
-        }
+          }
+        },
+        "internal_ms": 0.79,
+        "device": "cpu",
+        "nets": 3,
+        "shapes": 18,
+        "mosfets": 0,
+        "c_gnd_ff": 266.2958,
+        "c_coup_ff": 8.2935,
+        "r_tot_ohm": 0.0
       },
       "magic": {
         "ok": true,
-        "wall_ms": 465.84,
-        "peak_rss_mib": 59.95,
+        "wall_ms": 355.3,
+        "wall_ms_runs": [
+          354.17,
+          357.26,
+          355.97,
+          351.34,
+          355.3
+        ],
+        "peak_rss_mib": 58.16,
         "spice": {
           "mosfets": 0,
           "mims": 2,
@@ -1479,6 +1771,8 @@
           "total_cap_ff": 25.2539,
           "ground_cap_ff": 0.0,
           "coupling_cap_ff": 25.2539,
+          "net_count_in_spice": 6,
+          "pair_count_in_spice": 6,
           "net_total_ff": {
             "sub": 11.9561,
             "a_n1120_n1120#": 11.0825,
@@ -1494,9 +1788,41 @@
             "a_n1120_n1120#<->c1_0_0#": 3.8626,
             "c1_0_0#<->m5_n120_n120#": 2.1753,
             "m5_8964_2770#<->m6_n6533_2770#": 0.04
+          }
+        }
+      },
+      "kpex_25d": {
+        "ok": true,
+        "wall_ms": 1851.17,
+        "wall_ms_runs": [
+          1851.17,
+          1837.47,
+          1867.8,
+          1907.75,
+          1849.23
+        ],
+        "peak_rss_mib": 406.67,
+        "spice": {
+          "mosfets": 0,
+          "mims": 0,
+          "res_elements": 101,
+          "cap_elements": 139,
+          "total_r_ohm": 29.667,
+          "total_cap_ff": 703.6502,
+          "ground_cap_ff": 0.0,
+          "coupling_cap_ff": 703.6502,
+          "net_count_in_spice": 3,
+          "pair_count_in_spice": 3,
+          "net_total_ff": {
+            "\\$3": 694.6799,
+            "\\$4": 689.893,
+            "sub!": 22.7275
           },
-          "net_count_in_spice": 6,
-          "pair_count_in_spice": 6
+          "pair_caps_ff": {
+            "\\$3<->\\$4": 680.9227,
+            "\\$3<->sub!": 13.7572,
+            "\\$4<->sub!": 8.9703
+          }
         }
       }
     },
@@ -1504,27 +1830,30 @@
       "name": "ihp_sg13g2_sram_64x22",
       "pdk": "ihp-sg13g2",
       "cell": "RM_IHPSG13_2P_64x22_c2",
-      "gds": "/Users/cgao/pdks/ihp-open-pdk/3c3e3277d1e97fb9b4255e20ad86fec1d8a89f078f609274e917d1c5babb35b4/root/ihp-sg13g2/libs.ref/sg13g2_sram/gds/RM_IHPSG13_2P_64x22_c2.gds",
+      "gds": "libs.ref/sg13g2_sram/gds/RM_IHPSG13_2P_64x22_c2.gds",
+      "gds_sha256": "2dff2743a8adfaa02864df453ddc2fae63253f1992686844d1e23629f8769980",
       "rustrcx_25d_rcc": {
         "ok": true,
-        "wall_ms": 7613.28,
-        "peak_rss_mib": 1099.44,
-        "internal_ms": 7573.01,
-        "nets": 9905,
-        "shapes": 212878,
-        "devices": null,
-        "c_gnd_ff": 4155.3968,
-        "c_coup_ff": 33443.0079,
-        "r_tot_ohm": 18426494.108,
+        "wall_ms": 6180.65,
+        "wall_ms_runs": [
+          5978.37,
+          6039.13,
+          6222.48,
+          6180.65,
+          6318.92
+        ],
+        "peak_rss_mib": 1035.44,
         "spice": {
           "mosfets": 30764,
           "mims": 0,
-          "res_elements": 314664,
-          "cap_elements": 2984574,
-          "total_r_ohm": 18426494.108,
+          "res_elements": 313724,
+          "cap_elements": 2983773,
+          "total_r_ohm": 18317710.961,
           "total_cap_ff": 37598.3878,
           "ground_cap_ff": 4155.3975,
           "coupling_cap_ff": 33296.573,
+          "net_count_in_spice": 9939,
+          "pair_count_in_spice": 238727,
           "net_total_ff": {
             "VSS_": 12084.8444,
             "VDD_": 7729.9246,
@@ -1537,10 +1866,10 @@
             "A__5989": 221.072,
             "A__74": 221.072,
             "n9835": 220.4342,
-            "A__304": 204.4907,
             "A__5760": 204.4907,
-            "B_ADDR_DEC<3>": 200.8333,
+            "A__304": 204.4907,
             "B_ADDR_DEC<3>__5606": 200.8333,
+            "B_ADDR_DEC<3>": 200.8333,
             "B_DCLK_B_L": 198.3703
           },
           "pair_caps_ff": {
@@ -1560,38 +1889,46 @@
             "A__5678<->VDD_": 81.0673,
             "VDDARRAY_<->VSS": 74.478,
             "A__5955<->A__5989": 70.3213
-          },
-          "net_count_in_spice": 9939,
-          "pair_count_in_spice": 238727
-        }
+          }
+        },
+        "internal_ms": 6165.62,
+        "device": "cpu",
+        "nets": 9905,
+        "shapes": 212878,
+        "mosfets": 30764,
+        "c_gnd_ff": 4155.3968,
+        "c_coup_ff": 33443.0079,
+        "r_tot_ohm": 18317710.962
       },
       "rustrcx_25d_ticer": {
         "ok": true,
-        "wall_ms": 11055.68,
-        "peak_rss_mib": 1892.0,
-        "internal_ms": 11000.82,
-        "nets": 9905,
-        "shapes": 212878,
-        "devices": null,
-        "c_gnd_ff": 4155.3968,
-        "c_coup_ff": 33443.0079,
-        "r_tot_ohm": 274215634.164,
+        "wall_ms": 8859.3,
+        "wall_ms_runs": [
+          8773.69,
+          8809.88,
+          8861.84,
+          9101.81,
+          8859.3
+        ],
+        "peak_rss_mib": 2117.69,
         "spice": {
           "mosfets": 30764,
           "mims": 0,
-          "res_elements": 211166,
-          "cap_elements": 5641402,
-          "total_r_ohm": 274215634.168,
-          "total_cap_ff": 37598.3353,
+          "res_elements": 210492,
+          "cap_elements": 5657511,
+          "total_r_ohm": 280649255.794,
+          "total_cap_ff": 37598.3352,
           "ground_cap_ff": 4155.3958,
-          "coupling_cap_ff": 33254.693,
+          "coupling_cap_ff": 33254.6921,
+          "net_count_in_spice": 9959,
+          "pair_count_in_spice": 247019,
           "net_total_ff": {
-            "VSS_": 12084.8261,
-            "VDD_": 7729.914,
-            "VDDARRAY_": 1554.6508,
+            "VSS_": 12084.8259,
+            "VDD_": 7729.9144,
+            "VDDARRAY_": 1554.6509,
             "A1__4721": 898.3638,
-            "A1__4718": 831.5292,
-            "A_": 732.5022,
+            "A1__4718": 831.5293,
+            "A_": 749.6571,
             "B_BLT_PMOS_DRIVE_": 605.5102,
             "A_BLC_PMOS_DRIVE_": 559.8662,
             "B_BLC_PMOS_DRIVE_": 556.6016,
@@ -1608,8 +1945,8 @@
             "VDDARRAY_<->VSS_": 846.5097,
             "VSS<->VSS_": 441.4204,
             "VDD_<->VSS": 333.4725,
-            "A_<->VSS_": 139.8564,
-            "A_<->VDD_": 119.7765,
+            "A_<->VSS_": 143.5855,
+            "A_<->VDD_": 121.5403,
             "A1__4718<->VDD_": 118.004,
             "VDD_<->n9837": 117.0813,
             "n9835<->n9836": 112.516,
@@ -1620,15 +1957,25 @@
             "A__3822<->VDD_": 95.373,
             "A1__4721<->VDD_": 90.9136,
             "A1__4721<->VSS_": 87.835
-          },
-          "net_count_in_spice": 9959,
-          "pair_count_in_spice": 246930
-        }
+          }
+        },
+        "internal_ms": 8834.44,
+        "device": "cpu",
+        "nets": 9905,
+        "shapes": 212878,
+        "mosfets": 30764,
+        "c_gnd_ff": 4155.3968,
+        "c_coup_ff": 33443.0079,
+        "r_tot_ohm": 280649255.791
       },
       "magic": {
         "ok": true,
-        "wall_ms": 44578.51,
-        "peak_rss_mib": 186.03,
+        "wall_ms": 36276.82,
+        "wall_ms_runs": [
+          36508.34,
+          36045.3
+        ],
+        "peak_rss_mib": 182.62,
         "spice": {
           "mosfets": 323,
           "mims": 0,
@@ -1638,6 +1985,8 @@
           "total_cap_ff": 6442.2675,
           "ground_cap_ff": 1443.3034,
           "coupling_cap_ff": 2782.4448,
+          "net_count_in_spice": 1029,
+          "pair_count_in_spice": 7203,
           "net_total_ff": {
             "VDD": 1113.749,
             "RM_IHPSG13_2P_WLDRV16X8_AB": 327.8239,
@@ -1673,16 +2022,13 @@
             "RM_IHPSG13_2P_WLDRV16X8_AB<->VDDARRAY": 20.1601,
             "A_ADDR_DEC_O<1><->A_ADDR_DEC_O<7>": 19.7556,
             "A_ADDR_COL_O<1><->A_ADDR_DEC_O<5>": 19.5683
-          },
-          "net_count_in_spice": 1029,
-          "pair_count_in_spice": 7203
+          }
         }
       },
       "kpex_25d": {
         "ok": false,
-        "wall_ms": 90004.71,
-        "peak_rss_mib": 0.0,
-        "timeout": true
+        "error": "no result within 90 s",
+        "failed_in": "warm-up"
       }
     }
   ]

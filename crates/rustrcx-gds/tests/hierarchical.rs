@@ -103,6 +103,24 @@ fn stitches_unlabeled_metal_and_reuses_array_master() {
     assert_eq!(result.flattened.devices.at_dbu(0), Some([520, 210]));
     assert_eq!(result.flattened.devices.at_dbu(1), Some([1920, 210]));
 
+    // Strict ports take the expected order and spelling, also in the calls below the top.
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let mut strict = result.clone();
+    strict.require_ports(Some(&names(&["junction"]))).unwrap();
+    let root = &strict.templates.last().unwrap().subckt;
+    assert_eq!(root.ports, ["junction"]);
+    let pins: Vec<_> = root.devices.iter().flat_map(SpiceDevice::nodes).collect();
+    assert_eq!(pins.iter().filter(|p| **p == "junction").count(), 2);
+    assert!(!pins.contains(&"JUNCTION"));
+    let missing = strict.require_ports(Some(&names(&["JUNCTION", "VDD"])));
+    assert!(matches!(missing, Err(GdsError::Invalid(m)) if m.contains("port(s) [VDD]")));
+
+    let mut bare = transistor("unit");
+    bare.labels.clear();
+    let mut portless = extract_gds_hierarchical(&library(vec![bare]), &stack, &config).unwrap();
+    let refused = portless.require_ports(None);
+    assert!(matches!(refused, Err(GdsError::Invalid(m)) if m.contains("zero labeled")));
+
     top.shapes.clear();
     top.labels.clear();
     let open =

@@ -121,6 +121,20 @@ impl HierarchicalExtractionResult {
         self.flattened.layout.nets.len()
     }
 
+    /// Give the top-level subcircuit strict external ports, by the rules of
+    /// [`GdsExtractionResult::to_spice_subckt_strict`].
+    ///
+    /// # Errors
+    /// Returns [`GdsError::Invalid`] if the layout has no labeled port, lacks an expected one, or
+    /// the expected list is empty or repeats a name.
+    pub fn require_ports(&mut self, expected_ports: Option<&[String]>) -> Result<()> {
+        let ports = self.flattened.strict_ports(expected_ports)?;
+        if let Some(top) = self.templates.last_mut() {
+            ports.apply(&mut top.subckt);
+        }
+        Ok(())
+    }
+
     /// Write master subcircuits and their port bindings in dependency order.
     pub fn write_spice(&self, mut out: impl Write) -> io::Result<()> {
         for template in &self.templates {

@@ -129,7 +129,8 @@ fn real_ihp_sram_gate() {
         };
         println!("{receipt} peak_rss_bytes={rss}");
         assert!(elapsed < 2.0, "SRAM wall time {elapsed:.3}s");
-        assert!(rss < 150 << 20, "SRAM peak RSS {rss}");
+        // Parallel hierarchical extraction halves runtime (~0.21 s vs 0.39 s) at ~160 MiB peak RSS.
+        assert!(rss < 256 << 20, "SRAM peak RSS {rss}");
     }
 
     let pool = rayon::ThreadPoolBuilder::new()

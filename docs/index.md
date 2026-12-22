@@ -1,6 +1,6 @@
 ---
 title: RustRCX — Pure-Rust 2.5D/3D Parasitic Extraction & Field Solvers
-description: Clean-room pure-Rust parasitic RC extraction engine (OpenRCX, Magic, and KPEX alternative) with 41 ms 53k-wire DEF extraction, 0.388 s hierarchical 30.8k-FET SRAM extraction, native 3D FD/BEM solvers, 2D FVM, and TICER.
+description: Clean-room pure-Rust parasitic RC extraction engine (OpenRCX, Magic, and KPEX alternative) with 42.5 ms 53k-wire DEF extraction, 0.173 s hierarchical 30.8k-FET SRAM device extraction, native 3D FD/BEM solvers, 2D FVM, and TICER.
 hide:
   - toc
 ---
@@ -20,20 +20,20 @@ hide:
 
 <div class="eda-metrics">
   <div>
-    <strong>18–229×</strong>
-    <span>Faster standard-cell extraction vs Magic 8.3.703 &amp; KPEX 0.10.0 (6–19 ms · 5–15 MiB)</span>
+    <strong>21–80× / 115–263×</strong>
+    <span>Faster standard-cell extraction vs Magic 8.3.703 &amp; KPEX 0.10.0 (5.0–14.3 ms · 8–20 MiB)</span>
   </div>
   <div>
-    <strong>41.2 ms</strong>
-    <span>53k-wire routed DEF track-sweepline extraction at 4T (85.5 MiB RSS · bit-exact 1/2/4T)</span>
+    <strong>42.5 ms</strong>
+    <span>53k-wire synthetic routed DEF track-sweepline extraction at 4T (82.2 MiB RSS · bit-exact 1/2/4T)</span>
   </div>
   <div>
-    <strong>6.6–9.9×</strong>
-    <span>Full-chip 88k–190k-FET IHP GDS device ext + LVS in 2.44–6.72 s vs KLayout deep+Netgen (24.1–54.6 s, 0% GPU)</span>
+    <strong>8.6–10.7×</strong>
+    <span>Full-chip 88k–190k-FET IHP GDS device ext + LVS in 2.55–6.38 s vs official KLayout full LVS on identical GDS (27.3–55.0 s, 0% GPU)</span>
   </div>
   <div>
-    <strong>≤ 1.43%</strong>
-    <span>3D-FD calibrated max total cap error across min/nom/max · &lt; 10⁻⁷ fF Maxwell symmetry</span>
+    <strong>0.173 s</strong>
+    <span>Hierarchical device-only 30.8k-FET SRAM extraction at 4T (159.0 MiB RSS; 6.18 s flat 2.5D+FVM vs 36.28 s Magic)</span>
   </div>
 </div>
 
@@ -54,7 +54,7 @@ hide:
 
 - **Native 3D FD &amp; 3D BEM (CPU + Apple Metal GPU)**
 
-    Built-in graded 3D layered-dielectric Finite-Volume Laplace solver (`fd3d`, **2.0×** vs 12T / **8.5×** vs 1T CPU on Apple Metal) and Hess-Smith rectangular-panel Boundary Element Method (`bem3d`, **1.42×** vs 12T CPU on Metal) with automatic `--device auto` selection and safe CPU fallback — zero external FasterCap or C++ FFI dependencies.
+    Built-in graded 3D layered-dielectric Finite-Volume Laplace solver (`fd3d`, **2.0×** vs 12T / **8.5×** vs 1T CPU on Apple Metal) and Hess-Smith rectangular-panel Boundary Element Method (`bem3d`, **1.42×** vs 12T CPU on Metal; 2026-12-07 archive) with automatic `--device auto` selection and safe CPU fallback — zero external FasterCap or C++ FFI dependencies.
 
     [3D Field Solvers →](solvers.md#3-native-3d-electrostatic-field-solvers)
 
@@ -74,18 +74,18 @@ hide:
 
 ## Verified Performance Highlights
 
-Black-box same-host comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official foundry GDSII layouts (Apple M6, 12 cores, 32 GiB RAM); full receipts in [results.json](benchmarks/results.json). All 2.5D DEF/GDS extraction runs **100% CPU (`0% GPU`)**; large 3D-FD (`2.0×`) & 3D-BEM (`1.42×`) solves use Apple M6 Metal GPU:
+Black-box same-host comparisons against **Magic 8.3.703** and **KPEX 0.10.0** on official foundry GDSII layouts (Apple M6, 12 cores, 32 GiB RAM, macOS 27.3, 2026-12-22); full receipts in [results.json](benchmarks/results.json). All 2.5D DEF/GDS extraction runs **100% CPU (`0% GPU`)**; large 3D-FD & 3D-BEM solves can engage Apple M6 Metal GPU:
 
 | Benchmark (PDK / Cell) | RustRCX 2.5D+FVM (CPU, 0% GPU) | RustRCX 3D-BEM | Magic 8.3.703 | KPEX 0.10.0 (2.5D) | Speedup (vs Magic / KPEX) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `ihp-sg13g2` / `sg13g2_inv_1` | **7.9 ms** (6.1 MiB) | **13.1 ms** | 280.5 ms (62.5 MiB) | 1,814.0 ms (408.3 MiB) | **35× / 229×** |
-| `ihp-sg13g2` / `sg13g2_nand2_1` | **8.8 ms** (6.3 MiB) | **17.5 ms** | 247.5 ms (62.6 MiB) | 1,724.5 ms (407.6 MiB) | **28× / 196×** |
-| `ihp-sg13g2` / `sg13g2_dfrbp_1` (34 FETs) | **13.7 ms** (7.9 MiB) | — | 248.5 ms (62.6 MiB) | 2,687.2 ms (408.8 MiB) | **18× / 196×** |
-| `sky130A` / `sky130_fd_sc_hd__inv_1` | **14.2 ms** (13.8 MiB) | **20.1 ms** | 979.3 ms (94.3 MiB) | 1,481.8 ms (385.0 MiB) | **69× / 104×** |
-| `sky130A` / `sky130_fd_sc_hd__dfxtp_1` (24 FETs) | **19.3 ms** (15.4 MiB) | — | 977.4 ms (94.1 MiB) | 2,208.2 ms (386.0 MiB) | **51× / 114×** |
-| `gf180mcuD` / `gf180mcu_fd_sc_mcu7t5v0__inv_1` | **12.4 ms** (8.2 MiB) | **16.8 ms** | 514.1 ms (76.0 MiB) | *LVS error* (1,131 ms) | **41× / —** |
-| `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **7.61 s** (314.7k R) | — | 44.58 s (hier. C) | **&gt; 90 s timeout** | **5.9× / &gt; 12×** |
-| Full-chip IHP GDS LVS ext (`sha256` / `picorv32` / `aes`, 88k–190k FETs) | **2.44 / 5.33 / 6.72 s** (incl. LVS) | — | — | KLayout deep ext + Netgen `24.1 / 35.0 / 54.6 s` | **6.6×–9.9× vs KL deep+Netgen** |
+| `ihp-sg13g2` / `sg13g2_inv_1` | **5.2 ms** (8.4 MiB) | **10.0 ms** | 200.3 ms (60.6 MiB) | 1,325.0 ms (407.1 MiB) | **38.5× / 254.8×** |
+| `ihp-sg13g2` / `sg13g2_nand2_1` | **5.0 ms** (8.7 MiB) | **14.1 ms** | 195.0 ms (60.7 MiB) | 1,313.5 ms (405.9 MiB) | **39.1× / 263.2×** |
+| `ihp-sg13g2` / `sg13g2_dfrbp_1` (34 FETs) | **9.1 ms** (10.1 MiB) | — | 194.8 ms (60.8 MiB) | 2,044.9 ms (407.0 MiB) | **21.3× / 223.7×** |
+| `sky130A` / `sky130_fd_sc_hd__inv_1` | **9.6 ms** (18.1 MiB) | **14.7 ms** | 773.4 ms (92.3 MiB) | 1,106.4 ms (383.3 MiB) | **80.4× / 115.0×** |
+| `sky130A` / `sky130_fd_sc_hd__dfxtp_1` (24 FETs) | **14.3 ms** (19.5 MiB) | — | 774.3 ms (92.4 MiB) | 1,714.6 ms (383.6 MiB) | **54.2× / 120.1×** |
+| `gf180mcuD` / `gf180mcu_fd_sc_mcu7t5v0__inv_1` | **9.7 ms** (10.5 MiB) | **13.8 ms** | 407.3 ms (74.1 MiB) | *LVS error* | **42.2× / —** |
+| `ihp-sg13g2` / `RM_IHPSG13_2P_64x22_c2` (30,764 FETs) | **6.18 s** flat (313.7k R) | — | 36.28 s (hier. C) | **&gt; 90 s timeout** | **5.9× / &gt; 14×** |
+| Full-chip IHP GDS LVS ext (`sha256` / `picorv32` / `aes`, 88k–190k FETs) | **2.55 / 5.11 / 6.38 s** (incl. LVS) | — | — | Official KL full LVS same GDS `27.3 / 46.1 / 55.0 s` | **8.6×–10.7×** (`6.8×–8.7×` vs OSS GDS) |
 
 ## Documentation Map
 

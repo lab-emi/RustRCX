@@ -173,3 +173,56 @@ fn extract_gds_admittance_failure_exits_with_code_1() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn strict_and_expected_ports_hold_with_and_without_hierarchical() {
+    let dir = std::env::temp_dir().join(format!("rustrcx-cli-ports-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create test directory");
+    let labeled = dir.join("labeled.gds");
+    write_two_wire_gds(&labeled);
+    let mut wire = GdsCell {
+        name: "unlabeled".into(),
+        ..GdsCell::default()
+    };
+    let metal1 = wire.shapes.entry(GdsLayerPair::new(8, 0)).or_default();
+    metal1.push(Rect::new(0, 0, 20_000, 200));
+    let unlabeled = dir.join("unlabeled.gds");
+    std::fs::write(&unlabeled, encode_gds_bytes(1000.0, &[wire])).expect("write test GDS");
+
+    for mode in [&[][..], &["--hierarchical"][..]] {
+        // Exit code, exported header (if a file was written) and diagnostics.
+        let export = |gds: &std::path::Path, ports: &[&str]| {
+            let netlist = dir.join("out.sp");
+            let _ = std::fs::remove_file(&netlist);
+            let out = Command::new(env!("CARGO_BIN_EXE_rustrcx"))
+                .arg("extract-gds")
+                .arg(gds)
+                .args(mode)
+                .args(ports)
+                .arg("--out-spice")
+                .arg(&netlist)
+                .output()
+                .expect("run rustrcx extract-gds");
+            let header = std::fs::read_to_string(&netlist).ok().map(|text| {
+                let line = text.lines().find(|l| l.starts_with(".subckt"));
+                line.expect("subcircuit header").to_owned()
+            });
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), header, stderr)
+        };
+        // The expected order and spelling win over the layout's.
+        let (code, header, stderr) = export(&labeled, &["--expected-ports", "NET_B, net_a"]);
+        assert_eq!(code, Some(0), "{mode:?}: {stderr}");
+        assert_eq!(header.as_deref(), Some(".subckt two_wires NET_B net_a"));
+
+        let (code, header, stderr) = export(&labeled, &["--expected-ports", "NET_A,NET_X"]);
+        assert_eq!((code, header), (Some(2), None), "{mode:?}");
+        assert!(stderr.contains("[NET_X]"), "{mode:?}: {stderr}");
+
+        let (code, header, stderr) = export(&unlabeled, &["--strict-ports"]);
+        assert_eq!((code, header), (Some(2), None), "{mode:?}");
+        assert!(stderr.contains("zero labeled external ports"), "{stderr}");
+        assert_eq!(export(&unlabeled, &[]).0, Some(0), "{mode:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

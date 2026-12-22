@@ -27,7 +27,7 @@ rustrcx [--device auto|cpu|gpu|metal|cuda] [--threads 0] [--format text|json] ex
   [--cell <TOP_CELL>] \
   --engine <2.5d|3d-fd|3d-bem|hybrid> \
   [--mode <devices|c|cc|r|rc|rcc>] [--hierarchical] \
-  [--port-labels <auto|top>] \
+  [--port-labels <auto|top>] [--strict-ports] [--expected-ports <A,B,...>] \
   [--magic-tech <PATH_TO_EXTRACT_TECH>] \
   [--exclusion-markers <ignore|tie|ports>] \
   [--exclusion-marker-layer <L/D[:layer1,layer2]>]... \
@@ -68,6 +68,24 @@ rustrcx extract-gds chip.gds --pdk ihp-sg13g2 \
   --cut "RM_IHPSG13_*=XSRAM" --exclude-net "VDD*" --exclude-net "VSS*" \
   --out-spice chip_pex.spice
 ```
+
+#### Strict ports
+
+By default a layout without labels still produces a netlist. For signoff, `--strict-ports` requires at least one labelled external port. `--expected-ports D,G,S,B` (which implies `--strict-ports`) requires every listed port; the SPICE header then carries exactly that list, in that order and spelling. If a port is missing, the command exits with code `2` before it writes any output. Both options also work without `--out-spice` and with `--hierarchical`, where they apply to the top cell.
+
+#### Cut cells
+
+`--cut` leaves matching cells out of the extraction and emits an `X` call for each instance. The JSON field `cut_report` shows how the remaining layout meets them:
+
+| Field | Meaning |
+| :--- | :--- |
+| `excluded_shapes` | Shapes inside the cut cells that were not extracted. |
+| `overlapping_shapes` | Extracted conductor rectangles that overlap a cut cell: inside the bounds of its conductors, on a layer the cell itself uses, and outside its labelled pin shapes. A rectangle counts once, however many cut cells it crosses. |
+| `instances[].overlaps` | The same overlap for one instance, by layer: number of `shapes`, `area_dbu2` and `bbox`. |
+| `instances[].pin_contact_dbu2` | Area where extracted metal lies on the cell's labelled pin shapes. A lead that ends on its pin belongs here and is not an overlap. |
+| `warnings` | Overlaps, unconnected pins, and extracted metal above or below the cell on layers it does not use. Coupling from that metal to the cell is not extracted. Text mode prints the first 20 on stderr. |
+
+If the cut cell has its own model, for example from an EM solver, an `overlapping_shapes` value above zero means that part of its metal may be counted twice, or that a lead runs through it. Overlap between two cut cells is not checked.
 
 #### Hierarchical extraction
 
@@ -138,7 +156,7 @@ Launch `rustlayout view chip.gds` and switch to the right-side **Parasitics** do
 
 1. Select **PDK** (`auto`, `sky130A`, `ihp-sg13g2`, `gf180mcuD`), **Corner** (`min`, `nom`, `max`), **Engine** (`2.5D+FVM`, `3D-FD`, `3D-BEM`, `Hybrid`), and **Mode** (`C`, `CC`, `R`, `RC`, `RCC`).
 2. Click **Extract Top Cell** or **Extract Viewport** to run `RustRCX` directly on the loaded `LayoutDb`.
-3. Filter extracted nets by name and click any **Net** row or **Coupling Hotspot** entry to zoom the 120–400+ FPS GPU viewport straight to the exact DBU bounding box with a live copper/mint highlight overlay.
+3. Filter extracted nets by name and click any **Net** row or **Coupling Hotspot** entry to zoom the 272–289 FPS GPU viewport straight to the exact DBU bounding box with a live copper/mint highlight overlay.
 
 ---
 

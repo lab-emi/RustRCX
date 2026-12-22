@@ -28,6 +28,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// Cut-cell warnings printed in text mode; JSON carries all of them.
+const MAX_PRINTED_WARNINGS: usize = 20;
+
 const AFTER_HELP: &str = "\
 Getting Started:
   # Extract RC parasitics to SPICE and SPEF (2.5D engine, default CPU):
@@ -213,10 +216,11 @@ struct ExtractGdsArgs {
     /// Output `RustLayout` parasitic overlay JSON (`rustrcx.overlay.v1`) path.
     #[arg(long)]
     out_overlay: Option<PathBuf>,
-    /// Refuse portless SPICE fallback when no labeled external ports are found in the GDS.
+    /// Fail if the GDS has no labeled external ports, instead of exporting every net as a port.
     #[arg(long)]
     strict_ports: bool,
-    /// Comma-separated canonical external port list for strict `.SUBCKT` terminal ordering.
+    /// Comma-separated external ports the GDS must label, in `.SUBCKT` order (implies
+    /// `--strict-ports`).
     #[arg(long)]
     expected_ports: Option<String>,
 }
@@ -497,6 +501,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 min_coupling_ff,
             };
 
+            let expected_ports: Option<Vec<String>> = expected_ports.map(|list| {
+                let names = list.split(',').map(str::trim);
+                names.filter(|n| !n.is_empty()).map(str::to_owned).collect()
+            });
+            let strict_ports = strict_ports || expected_ports.is_some();
+
             let hierarchy = if hierarchical {
                 if solver_engine != SolverEngine::Pex25d
                     || !reduce.eq_ignore_ascii_case("none")
@@ -507,14 +517,18 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     )
                     .into());
                 }
-                Some(extract_gds_file_hierarchical(
+                let mut stitched = extract_gds_file_hierarchical(
                     &gds,
                     &stack,
                     &HierarchicalConfig {
                         extraction: cfg.clone(),
                         ..HierarchicalConfig::default()
                     },
-                )?)
+                )?;
+                if strict_ports {
+                    stitched.require_ports(expected_ports.as_deref())?;
+                }
+                Some(stitched)
             } else {
                 None
             };
@@ -608,26 +622,19 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     None
                 };
 
+            let substrate = &stack.default_substrate_net;
+            // Checked before any output is written, also when no SPICE file was asked for.
+            let strict = if strict_ports && hierarchy.is_none() {
+                Some(result.to_spice_subckt_strict(substrate, expected_ports.as_deref())?)
+            } else {
+                None
+            };
             if let Some(sp) = &out_spice {
-                let parsed_expected_ports: Option<Vec<String>> =
-                    expected_ports.as_deref().map(|s| {
-                        s.split(',')
-                            .map(|tok| tok.trim().to_string())
-                            .filter(|tok| !tok.is_empty())
-                            .collect()
-                    });
                 if let Some(h) = &hierarchy {
                     let out = BufWriter::new(File::create(sp)?);
                     h.write_spice(out)?;
                 } else {
-                    let sub = if strict_ports || parsed_expected_ports.is_some() {
-                        result.to_spice_subckt_strict(
-                            &stack.default_substrate_net,
-                            parsed_expected_ports.as_deref(),
-                        )?
-                    } else {
-                        result.to_spice_subckt(&stack.default_substrate_net)
-                    };
+                    let sub = strict.unwrap_or_else(|| result.to_spice_subckt(substrate));
                     let out = BufWriter::new(File::create(sp)?);
                     write_spice_subckt(&sub, out)?;
                 }
@@ -699,6 +706,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     summary.total_coupling_ff,
                     summary.total_resistance_ohm
                 );
+                let warnings = summary.cut_report.iter().flat_map(|c| &c.warnings);
+                for warning in warnings.clone().take(MAX_PRINTED_WARNINGS) {
+                    eprintln!("WARNING: {warning}");
+                }
+                let hidden = warnings.count().saturating_sub(MAX_PRINTED_WARNINGS);
+                if hidden > 0 {
+                    eprintln!("WARNING: {hidden} more cut-cell warnings (use --json to see all)");
+                }
             }
             if !admittance_passed {
                 return Ok(ExitCode::from(1));

@@ -39,7 +39,7 @@ Replaces external C++ FasterCap with a pure-Rust first-kind single-layer boundar
 
 - Discretizes conductor faces into rectangular panels and evaluates exact analytical **Hess-Smith** potential integrals `P_ij = (1 / 4πε_eff) ∬_{S_j} dS' / ‖r_i − r'‖` plus ground-plane method of images (`z' → −z'`).
 - Solves `P σ = φ` via Jacobi-preconditioned restarted GMRES(30) and integrates panel charges to assemble the full 3D Maxwell capacitance matrix.
-- Validated within `< 2%` of the classical free-space unit-cube reference (`C / (4πε₀ a) = 0.660678`) and runs in `13–20 ms` on real standard cells.
+- Validated within `< 2%` of the classical free-space unit-cube reference (`C / (4πε₀ a) = 0.660678`) and runs in `10.0–14.7 ms` on real standard cells.
 
 ## 4. TICER Reduction & Admittance Verification
 

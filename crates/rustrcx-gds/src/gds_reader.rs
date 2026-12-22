@@ -6,6 +6,7 @@ use crate::{GdsError, Result};
 use flate2::read::GzDecoder;
 use rustrcx_core::geom::Rect;
 use rustrcx_profile::GdsLayerPair;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -181,6 +182,33 @@ pub struct CutInstance {
     pub pin_labels: Vec<GdsLabel>,
     /// Total shapes inside this blackboxed subtree that were excluded from flattening.
     pub excluded_shapes: usize,
+    /// Bounds of those shapes on each GDS layer.
+    pub layer_bounds: BTreeMap<GdsLayerPair, Rect>,
+    /// The cell's own shapes that contain one of its pin labels, on any layer.
+    pub pin_shapes: Vec<(GdsLayerPair, Rect)>,
+}
+
+/// Shapes of a cell and all its children, in the cell's own coordinates.
+#[derive(Clone, Default)]
+struct CellExtent {
+    bounds: BTreeMap<GdsLayerPair, Rect>,
+    shapes: usize,
+}
+
+impl CellExtent {
+    fn cover(&mut self, layer: GdsLayerPair, rect: Rect) {
+        self.bounds
+            .entry(layer)
+            .and_modify(|b| *b = b.union(rect))
+            .or_insert(rect);
+    }
+}
+
+/// One `--cut` cell and the number of its instances met so far.
+struct CutMaster {
+    instances: usize,
+    extent: CellExtent,
+    pin_shapes: Vec<(GdsLayerPair, Rect)>,
 }
 
 /// Flattened physical layout of one top cell ready for connectivity & PEX.
@@ -614,7 +642,7 @@ impl GdsLibrary {
         let mut layers: BTreeMap<GdsLayerPair, Vec<Rect>> = BTreeMap::new();
         let mut labels: Vec<GdsLabel> = Vec::new();
         let mut cut_instances: Vec<CutInstance> = Vec::new();
-        let mut cut_counters: HashMap<String, usize> = HashMap::new();
+        let mut cut_masters: HashMap<String, CutMaster> = HashMap::new();
         let mut stack: Vec<String> = Vec::new();
         let mut raw_shape_count = 0usize;
 
@@ -627,7 +655,7 @@ impl GdsLibrary {
             &mut layers,
             &mut labels,
             &mut cut_instances,
-            &mut cut_counters,
+            &mut cut_masters,
             &mut raw_shape_count,
         )?;
 
@@ -649,25 +677,62 @@ impl GdsLibrary {
         })
     }
 
-    fn cell_bbox_local(&self, name: &str, depth: usize) -> Option<Rect> {
-        if depth > MAX_HIERARCHY_DEPTH {
-            return None;
+    /// Add the extent of a cell and all its children to `known`.
+    fn measure_cell<'a>(
+        &'a self,
+        name: &'a str,
+        stack: &mut Vec<&'a str>,
+        known: &mut HashMap<&'a str, CellExtent>,
+    ) -> Result<()> {
+        if known.contains_key(name) {
+            return Ok(());
         }
-        let cell = self.cells.get(name)?;
-        let mut bb: Option<Rect> = None;
-        for rects in cell.shapes.values() {
-            for &r in rects {
-                bb = Some(bb.map_or(r, |b| b.union(r)));
+        if stack.len() > MAX_HIERARCHY_DEPTH {
+            return Err(GdsError::Budget("GDS hierarchy depth exceeded".into()));
+        }
+        if stack.contains(&name) {
+            return Err(GdsError::HierarchyCycle(name.to_owned()));
+        }
+        let mut extent = CellExtent::default();
+        // An unresolved external cell reference is treated as an empty box.
+        if let Some(cell) = self.cells.get(name) {
+            stack.push(name);
+            for (&layer, rects) in &cell.shapes {
+                extent.shapes = extent.shapes.saturating_add(rects.len());
+                for &rect in rects {
+                    extent.cover(layer, rect);
+                }
             }
-        }
-        for r in &cell.refs {
-            if let Some(cb) = self.cell_bbox_local(&r.cell_name, depth + 1) {
-                let tr = Transform::from_gds(r.reflect_x, r.angle_deg, r.origin);
-                let tb = tr.apply_rect(cb);
-                bb = Some(bb.map_or(tb, |b| b.union(tb)));
+            for r in &cell.refs {
+                self.measure_cell(&r.cell_name, stack, known)?;
+                let child = &known[r.cell_name.as_str()];
+                let (cols, rows, cstep, rstep) = r.array.unwrap_or((1, 1, [0; 2], [0; 2]));
+                if cols == 0 || rows == 0 {
+                    continue;
+                }
+                let placed = (cols as usize).saturating_mul(rows as usize);
+                extent.shapes = extent
+                    .shapes
+                    .saturating_add(child.shapes.saturating_mul(placed));
+                // The corner elements bound the whole array.
+                let corners = [(0, 0), (cols - 1, 0), (0, rows - 1), (cols - 1, rows - 1)];
+                let corners = if placed > 1 {
+                    &corners[..]
+                } else {
+                    &corners[..1]
+                };
+                for &(col, row) in corners {
+                    let at = array_origin(r.origin, col, row, cstep, rstep);
+                    let tr = Transform::from_gds(r.reflect_x, r.angle_deg, at);
+                    for (&layer, &rect) in &child.bounds {
+                        extent.cover(layer, tr.apply_rect(rect));
+                    }
+                }
             }
+            stack.pop();
         }
-        bb
+        known.insert(name, extent);
+        Ok(())
     }
 
     fn flatten_rec(
@@ -680,7 +745,7 @@ impl GdsLibrary {
         layers: &mut BTreeMap<GdsLayerPair, Vec<Rect>>,
         labels: &mut Vec<GdsLabel>,
         cut_instances: &mut Vec<CutInstance>,
-        cut_counters: &mut HashMap<String, usize>,
+        cut_masters: &mut HashMap<String, CutMaster>,
         raw_shape_count: &mut usize,
     ) -> Result<()> {
         if depth > MAX_HIERARCHY_DEPTH {
@@ -726,10 +791,7 @@ impl GdsLibrary {
                 }
                 for row in 0..rows {
                     for col in 0..cols {
-                        let at = [
-                            r.origin[0] + i64::from(col) * cstep[0] + i64::from(row) * rstep[0],
-                            r.origin[1] + i64::from(col) * cstep[1] + i64::from(row) * rstep[1],
-                        ];
+                        let at = array_origin(r.origin, col, row, cstep, rstep);
                         let child_tr =
                             tr.compose(Transform::from_gds(r.reflect_x, r.angle_deg, at));
                         if let Some(rule) = cut_match {
@@ -738,8 +800,8 @@ impl GdsLibrary {
                                 rule,
                                 child_tr,
                                 cut_instances,
-                                cut_counters,
-                            );
+                                cut_masters,
+                            )?;
                         } else {
                             self.flatten_rec(
                                 &r.cell_name,
@@ -750,7 +812,7 @@ impl GdsLibrary {
                                 layers,
                                 labels,
                                 cut_instances,
-                                cut_counters,
+                                cut_masters,
                                 raw_shape_count,
                             )?;
                         }
@@ -759,7 +821,7 @@ impl GdsLibrary {
             } else {
                 let child_tr = tr.compose(Transform::from_gds(r.reflect_x, r.angle_deg, r.origin));
                 if let Some(rule) = cut_match {
-                    self.record_cut(&r.cell_name, rule, child_tr, cut_instances, cut_counters);
+                    self.record_cut(&r.cell_name, rule, child_tr, cut_instances, cut_masters)?;
                 } else {
                     self.flatten_rec(
                         &r.cell_name,
@@ -770,7 +832,7 @@ impl GdsLibrary {
                         layers,
                         labels,
                         cut_instances,
-                        cut_counters,
+                        cut_masters,
                         raw_shape_count,
                     )?;
                 }
@@ -781,24 +843,35 @@ impl GdsLibrary {
         Ok(())
     }
 
-    fn count_cell_shapes(&self, name: &str, depth: usize) -> usize {
-        if depth > MAX_HIERARCHY_DEPTH {
-            return 0;
+    fn cut_master(&self, cell_name: &str) -> Result<CutMaster> {
+        let mut known = HashMap::new();
+        self.measure_cell(cell_name, &mut Vec::new(), &mut known)?;
+        let extent = known.remove(cell_name).unwrap_or_default();
+        let mut pin_shapes = Vec::new();
+        if let Some(cell) = self.cells.get(cell_name) {
+            let mut pins: Vec<[i64; 2]> = cell
+                .labels
+                .iter()
+                .filter(|l| !l.text.trim().is_empty())
+                .map(|l| l.at)
+                .collect();
+            pins.sort_unstable();
+            for (&layer, rects) in &cell.shapes {
+                pin_shapes.extend(rects.iter().filter_map(|&rect| {
+                    let first = pins.partition_point(|at| at[0] < rect.lx);
+                    pins[first..]
+                        .iter()
+                        .take_while(|at| at[0] <= rect.ux)
+                        .any(|&at| rect.contains_point(at))
+                        .then_some((layer, rect))
+                }));
+            }
         }
-        let Some(cell) = self.cells.get(name) else {
-            return 0;
-        };
-        let mut total: usize = cell.shapes.values().map(Vec::len).sum();
-        for r in &cell.refs {
-            let mult = r.array.map_or(1usize, |(c, rw, _, _)| {
-                (c as usize).saturating_mul(rw as usize)
-            });
-            total = total.saturating_add(
-                self.count_cell_shapes(&r.cell_name, depth + 1)
-                    .saturating_mul(mult),
-            );
-        }
-        total
+        Ok(CutMaster {
+            instances: 0,
+            extent,
+            pin_shapes,
+        })
     }
 
     fn record_cut(
@@ -807,19 +880,29 @@ impl GdsLibrary {
         rule: &CutRule,
         tr: Transform,
         cut_instances: &mut Vec<CutInstance>,
-        cut_counters: &mut HashMap<String, usize>,
-    ) {
-        let count = cut_counters.entry(cell_name.to_owned()).or_insert(0);
-        *count += 1;
-        let prefix = match &rule.prefix {
-            Some(p) if *count == 1 => p.clone(),
-            Some(p) => format!("{p}_{count}"),
-            None => format!("{cell_name}_{count}"),
+        cut_masters: &mut HashMap<String, CutMaster>,
+    ) -> Result<()> {
+        let master = match cut_masters.entry(cell_name.to_owned()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(first) => first.insert(self.cut_master(cell_name)?),
         };
-        let bbox = self
-            .cell_bbox_local(cell_name, 0)
-            .map_or(Rect::new(tr.tx, tr.ty, tr.tx, tr.ty), |b| tr.apply_rect(b));
-        let excluded_shapes = self.count_cell_shapes(cell_name, 0);
+        master.instances += 1;
+        let prefix = match (&rule.prefix, master.instances) {
+            (Some(p), 1) => p.clone(),
+            (Some(p), count) => format!("{p}_{count}"),
+            (None, count) => format!("{cell_name}_{count}"),
+        };
+        let layer_bounds: BTreeMap<_, _> = master
+            .extent
+            .bounds
+            .iter()
+            .map(|(&layer, &rect)| (layer, tr.apply_rect(rect)))
+            .collect();
+        let bbox = layer_bounds
+            .values()
+            .copied()
+            .reduce(Rect::union)
+            .unwrap_or(Rect::new(tr.tx, tr.ty, tr.tx, tr.ty));
         let pin_labels = self
             .cells
             .get(cell_name)
@@ -840,9 +923,29 @@ impl GdsLibrary {
             prefix,
             bbox,
             pin_labels,
-            excluded_shapes,
+            excluded_shapes: master.extent.shapes,
+            layer_bounds,
+            pin_shapes: master
+                .pin_shapes
+                .iter()
+                .map(|&(layer, rect)| (layer, tr.apply_rect(rect)))
+                .collect(),
         });
+        Ok(())
     }
+}
+
+/// Origin of one element of an `AREF`.
+fn array_origin(
+    origin: [i64; 2],
+    col: u32,
+    row: u32,
+    col_step: [i64; 2],
+    row_step: [i64; 2],
+) -> [i64; 2] {
+    [0, 1].map(|axis| {
+        origin[axis] + i64::from(col) * col_step[axis] + i64::from(row) * row_step[axis]
+    })
 }
 
 /// Write a simple GDSII binary stream from a list of cells (useful for canonical tests
