@@ -1,5 +1,5 @@
 site_name: RustRCX
-site_description: Rust, Rust 2.5D and 3D parasitic extraction engine and electrostatic field solver suite for RustEDA.
+site_description: Parasitic extraction and electrostatic field solvers for RustEDA, implemented in Rust.
 site_url: https://lab-emi.github.io/RustRCX/
 repo_url: https://github.com/lab-emi/RustRCX
 repo_name: lab-emi/RustRCX
@@ -9,7 +9,9 @@ docs_dir: .
 site_dir: ../.work/docs-site
 exclude_docs: |
   /mkdocs.yml
+  /requirements.in
   /requirements.txt
+  /_tools/
 strict: true
 theme:
   name: material

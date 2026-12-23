@@ -26,9 +26,11 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: docs/requirements.txt
-      - run: python -m pip install -r docs/requirements.txt
+      - run: python -m pip install --require-hashes -r docs/requirements.txt
       - name: Build strict MkDocs Material site
         run: python -m mkdocs build --strict -f docs/mkdocs.yml
+      - name: Include project and browser notices
+        run: python docs/_tools/package_material.py .work/docs-site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: .work/docs-site
