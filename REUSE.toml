@@ -1,0 +1,17 @@
+version = 1
+
+# Process tables under fixtures/pdk need a separate source review.
+# The documentation notice annotation covers the compilation. Component terms remain intact.
+[[annotations]]
+path = [
+    ".gitignore", ".github/workflows/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+    "README.md", "NOTICE", "THIRD_PARTY_NOTICES.md", "crates/**/Cargo.toml", "crates/**/*.rs",
+    "docs/**/*.md", "docs/assets/*.svg", "docs/assets/*.gif", "clippy.toml", "deny.toml",
+    "rustfmt.toml", "docs/mkdocs.yml", "docs/requirements.in", "docs/requirements.txt",
+    "docs/stylesheets/rusteda.css", "docs/_tools/package_material.py", "benchmarks/*.py",
+    "benchmarks/results.json", "docs/benchmarks/results.json", "third-party/profiles.csv",
+    "docs/_tools/site-notices.txt",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustEDA contributors"
+SPDX-License-Identifier = "Apache-2.0"
