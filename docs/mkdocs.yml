@@ -63,6 +63,9 @@ markdown_extensions:
       alternate_style: true
 extra_css:
   - stylesheets/rusteda.css
+  - stylesheets/accessibility.css
+extra_javascript:
+  - javascripts/navigation.js
 validation:
   nav:
     omitted_files: info
